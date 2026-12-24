@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(body);
 
     std.debug.print("Uploaded chunked POST to {s}\n", .{stream.final_url});
-    std.debug.print("Status: {d} {s}\n", .{ stream.status().code(), stream.reason() });
+    std.debug.print("Status: {d} {s}\n", .{ kite.http.statusCode(stream.status()), stream.reason() });
     const preview_len = @min(body.len, 240);
     std.debug.print("--- response preview ---\n{s}\n", .{body[0..preview_len]});
 }

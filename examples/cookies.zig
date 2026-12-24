@@ -117,7 +117,7 @@ pub fn main(init: std.process.Init) !void {
         defer res.deinit();
         std.debug.print("1. POST /login -> final={s} status={d} body=\"{s}\" (jar count={d})\n", .{
             res.final_url,
-            res.status.code(),
+            kite.http.statusCode(res.status),
             res.body,
             jar.count(),
         });
@@ -128,7 +128,7 @@ pub fn main(init: std.process.Init) !void {
         var res = try client.fetch(.{ .method = .POST, .url = logout_url });
         defer res.deinit();
         std.debug.print("2. POST /logout -> status={d} body=\"{s}\" (jar count={d})\n", .{
-            res.status.code(),
+            kite.http.statusCode(res.status),
             res.body,
             jar.count(),
         });
@@ -139,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
         var res = try client.get(profile_url);
         defer res.deinit();
         std.debug.print("3. GET /profile after logout -> status={d} body=\"{s}\"\n", .{
-            res.status.code(),
+            kite.http.statusCode(res.status),
             res.body,
         });
     }

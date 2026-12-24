@@ -49,6 +49,6 @@ pub fn main(init: std.process.Init) !void {
     }
 
     std.debug.print("Streamed {s}\n", .{stream.final_url});
-    std.debug.print("Status: {d} {s}\n", .{ stream.status().code(), stream.reason() });
+    std.debug.print("Status: {d} {s}\n", .{ kite.http.statusCode(stream.status()), stream.reason() });
     std.debug.print("Read {d} bytes across {d} chunk(s)\n", .{ total_bytes, chunks });
 }

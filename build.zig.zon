@@ -1,17 +1,22 @@
+// Managed by rig (edit rig.zon and run 'rig sync')
 .{
     .name = .kite,
-    .version = "0.2.0",
-    .minimum_zig_version = "0.17.1",
+    .version = "0.3.0",
     .fingerprint = 0xfcee7694db4c6a0b,
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "rig.zon",
         "LICENSE",
         "src",
     },
     .dependencies = .{
+        .tls = .{
+            .url = "https://github.com/dacheng-zig/tls/archive/refs/tags/0.1.2.tar.gz",
+            .hash = "tls-0.1.2-l63oBuHeAwBqL-xGeASTHRIlZKGNr_PoNZ_LUgsyMtA1",
+        },
         .zio = .{
-            .url = "https://codeload.github.com/lalinsky/zio/tar.gz/refs/tags/v0.20.1",
+            .url = "https://github.com/lalinsky/zio/archive/refs/tags/v0.20.1.tar.gz",
             .hash = "zio-0.20.1-xHbVVI0wLwDgE2dXWDCWH0UfCQYEhnBYHs1Td12oAGeR",
         },
     },

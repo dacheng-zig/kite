@@ -1,5 +1,5 @@
 //! JSON REST API example: Bearer auth, custom headers, form/query encoding,
-//! `client.postJson()`, per-request timeout, and `Response.json()` decoding.
+//! `client.postJson()`, client default timeout, and `Response.json()` decoding.
 //!
 //! Usage:
 //!   zig build example-json
@@ -61,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
     defer res.deinit();
 
     std.debug.print("POST {s}\n", .{res.final_url});
-    std.debug.print("Status: {d} {s} ({d} bytes)\n", .{ res.status.code(), res.reason, res.body.len });
+    std.debug.print("Status: {d} {s} ({d} bytes)\n", .{ kite.statusCode(res.status), res.reason, res.body.len });
 
     const parsed = try res.json(EchoReply, gpa, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();

@@ -49,7 +49,7 @@ const FlakyServer = struct {
 };
 
 fn onExchange(_: ?*anyopaque, m: kite.ExchangeMetrics) void {
-    const code: u16 = if (m.status) |s| s.code() else 0;
+    const code: u16 = if (m.status) |s| kite.http.statusCode(s) else 0;
     std.debug.print("[trace] {s} {s} -> {d} | reused={} | connect={d}us ttfb={d}us total={d}us\n", .{
         m.method.name(),
         m.target,
@@ -98,13 +98,13 @@ pub fn main(init: std.process.Init) !void {
     {
         var res = try client.get(url);
         defer res.deinit();
-        std.debug.print("Final response: {d} {s} body=\"{s}\"\n\n", .{ res.status.code(), res.reason, res.body });
+        std.debug.print("Final response: {d} {s} body=\"{s}\"\n\n", .{ kite.http.statusCode(res.status), res.reason, res.body });
     }
 
     std.debug.print("--- Request 2 (reuses keep-alive socket from Pool) ---\n", .{});
     {
         var res = try client.get(url);
         defer res.deinit();
-        std.debug.print("Final response: {d} {s} body=\"{s}\"\n", .{ res.status.code(), res.reason, res.body });
+        std.debug.print("Final response: {d} {s} body=\"{s}\"\n", .{ kite.http.statusCode(res.status), res.reason, res.body });
     }
 }

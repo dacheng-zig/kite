@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     defer res.deinit();
 
     std.debug.print("GET {s}\n", .{res.final_url});
-    std.debug.print("Status: {d} {s}\n", .{ res.status.code(), res.reason });
+    std.debug.print("Status: {d} {s}\n", .{ kite.http.statusCode(res.status), res.reason });
     if (res.headers.get("Content-Type")) |ct| {
         std.debug.print("Content-Type: {s}\n", .{ct});
     }

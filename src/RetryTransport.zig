@@ -1,13 +1,12 @@
 //! Configurable retry decorator implementing `kite.Transport`.
 //!
-//! Wraps any `Transport` (such as `Pool.transport()` or `MockTransport.transport()`)
-//! without modifying `Client`. Enforces strict idempotency and rewindable-body
-//! guards by default, respects `Retry-After` (RFC 9110 §10.2.3), applies bounded
-//! exponential backoff with jitter, and releases connections BEFORE sleeping so
-//! pool slots are never held idle during backoff.
+//! Wraps any `Transport` (such as `Pool.transport()`, `CircuitBreakerTransport.transport()`,
+//! or `MockTransport.transport()`) without modifying `Client`. Enforces strict
+//! idempotency and rewindable-body guards by default, honors `Retry-After`
+//! (RFC 9110 §10.2.3), applies bounded exponential backoff with equal jitter,
+//! and releases pooled connections BEFORE sleeping.
 
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 
 const zio = @import("zio");
 const http = @import("http.zig");
@@ -16,6 +15,7 @@ const Transport = @import("Transport.zig");
 const RetryTransport = @This();
 
 const drain_limit: usize = 4 * 1024;
+const retry_drain_timeout: zio.Duration = .fromSeconds(1);
 
 pub const default_retry_statuses = [_]http.Status{
     .request_timeout, // 408
@@ -28,10 +28,10 @@ pub const default_retry_statuses = [_]http.Status{
 /// Coroutine-safe token-bucket retry budget that prevents retry storms during
 /// downstream outages (inspired by Envoy/Linkerd retry budgets).
 ///
-/// Every primary request deposits `deposit_per_request` tokens (and time refills
-/// `min_retries_per_sec * withdraw_per_retry` tokens/sec for low-QPS traffic).
-/// Every retry consumes `withdraw_per_retry` tokens; once the bucket drops below
-/// `withdraw_per_retry`, retries are shed immediately instead of amplifying load.
+/// Every primary request reaching upstream deposits `deposit_per_request` tokens,
+/// and elapsed time refills `min_retries_per_sec * withdraw_per_retry` tokens/sec
+/// for low-QPS traffic. Every retry consumes `withdraw_per_retry` tokens; once
+/// below that threshold, retries are shed immediately instead of amplifying load.
 ///
 /// With defaults (`deposit = 2`, `withdraw = 10`), sustained retries are bounded
 /// to 20% of primary traffic plus a `min_retries_per_sec` floor.
@@ -69,21 +69,46 @@ pub const RetryBudget = struct {
         self.mutex.lockUncancelable();
         defer self.mutex.unlock();
         self.refillLocked();
+        if (self.opts.withdraw_per_retry == 0) return true;
         if (self.tokens < self.opts.withdraw_per_retry) return false;
         self.tokens -= self.opts.withdraw_per_retry;
         return true;
     }
 
+    /// Refunds a previously withdrawn retry token (e.g. when backoff sleep is canceled).
+    pub fn refundRetry(self: *RetryBudget) void {
+        self.mutex.lockUncancelable();
+        defer self.mutex.unlock();
+        self.tokens = @min(self.opts.capacity, self.tokens +| self.opts.withdraw_per_retry);
+    }
+
+    /// Returns the current available token count after time-based refill.
+    pub fn availableTokens(self: *RetryBudget) u64 {
+        self.mutex.lockUncancelable();
+        defer self.mutex.unlock();
+        self.refillLocked();
+        return self.tokens;
+    }
+
     fn refillLocked(self: *RetryBudget) void {
-        if (self.opts.min_retries_per_sec == 0) return;
         const now = zio.Timestamp.now(.awake);
-        const elapsed_ns = now.toNanoseconds() -| self.last_refill.toNanoseconds();
-        const tokens_per_sec = self.opts.min_retries_per_sec *| self.opts.withdraw_per_retry;
-        const added = (@as(u128, elapsed_ns) * tokens_per_sec) / std.time.ns_per_s;
-        if (added > 0) {
+        const tokens_per_sec: u128 = @as(u128, self.opts.min_retries_per_sec) *| @as(u128, self.opts.withdraw_per_retry);
+        if (tokens_per_sec == 0 or self.tokens >= self.opts.capacity) {
             self.last_refill = now;
+            return;
+        }
+        const elapsed_ns: u128 = now.toNanoseconds() -| self.last_refill.toNanoseconds();
+        const added = (elapsed_ns *| tokens_per_sec) / std.time.ns_per_s;
+        if (added > 0) {
+            // Advance `last_refill` only by the exact time spent producing whole tokens
+            // so sub-token fractional remainder is preserved across frequent calls.
+            const consumed_ns: u64 = @intCast(@min((added *| std.time.ns_per_s) / tokens_per_sec, elapsed_ns));
+            self.last_refill = .fromNanoseconds(self.last_refill.toNanoseconds() +| consumed_ns);
             const added_u64: u64 = @intCast(@min(added, std.math.maxInt(u64)));
             self.tokens = @min(self.opts.capacity, self.tokens +| added_u64);
+            if (self.tokens >= self.opts.capacity) {
+                self.last_refill = now;
+            }
         }
     }
 };
@@ -95,10 +120,10 @@ pub const Config = struct {
     initial_backoff: zio.Duration = .fromMilliseconds(100),
     /// Hard ceiling for both exponential backoff and server-supplied `Retry-After`.
     max_backoff: zio.Duration = .fromSeconds(10),
-    /// When true, only idempotent methods (GET/HEAD/OPTIONS/TRACE/PUT/DELETE) are retried.
-    /// Non-rewindable streaming bodies are never retried regardless of this flag.
+    /// When true, only idempotent methods (GET/HEAD/OPTIONS/TRACE/QUERY/PUT/DELETE)
+    /// are retried. Non-rewindable streaming bodies are never retried regardless.
     only_idempotent: bool = true,
-    /// Honor server `Retry-After` headers (delay-seconds or IMF-fixdate HTTP-date).
+    /// Honor server `Retry-After` headers (delay-seconds or HTTP-date).
     respect_retry_after: bool = true,
     /// HTTP status codes eligible for retry.
     retry_statuses: []const http.Status = &default_retry_statuses,
@@ -116,6 +141,8 @@ pub fn init(inner: Transport, config: Config) RetryTransport {
     };
 }
 
+/// Returns a `Transport` vtable handle bound to `self`'s address; `self` must
+/// remain pinned in memory while the returned handle is in use.
 pub fn transport(self: *RetryTransport) Transport {
     return .{
         .ptr = self,
@@ -133,26 +160,46 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
         (!self.config.only_idempotent or req.method.isIdempotent());
 
     if (!eligible) {
-        return self.inner.openExchange(req);
+        const ex = self.inner.openExchange(req) catch |err| {
+            if (shouldDepositBudget(err)) {
+                if (self.config.budget) |b| b.recordRequest();
+            }
+            return err;
+        };
+        if (self.config.budget) |b| b.recordRequest();
+        return ex;
     }
 
-    if (self.config.budget) |b| b.recordRequest();
-
+    var recorded_primary = false;
     var attempt: u8 = 0;
     while (true) {
         var ex = self.inner.openExchange(req) catch |err| {
+            if (Transport.isLocalClientError(err) and attempt > 0) {
+                // Previous retry attempt withdrew a token before hitting a local error (e.g. CircuitOpen).
+                if (self.config.budget) |b| b.refundRetry();
+            }
+            if (!recorded_primary and shouldDepositBudget(err)) {
+                if (self.config.budget) |b| b.recordRequest();
+                recorded_primary = true;
+            }
             if (attempt < self.config.max_retries and isRetryableError(err) and self.allowRetry()) {
-                try zio.sleep(self.computeBackoff(attempt, null));
+                try self.sleepBackoff(attempt, null);
                 attempt += 1;
                 continue;
             }
             return err;
         };
+        if (!recorded_primary) {
+            if (self.config.budget) |b| b.recordRequest();
+            recorded_primary = true;
+        }
 
+        // Eagerly call `receiveHead()` inside `openExchange()` so retries happen without
+        // allocating a wrapper Exchange (relies on `Exchange.receiveHead()` being idempotent).
         const head = ex.receiveHead() catch |err| {
             ex.deinit();
             if (attempt < self.config.max_retries and isRetryableError(err) and self.allowRetry()) {
-                try zio.sleep(self.computeBackoff(attempt, null));
+                try self.sleepBackoff(attempt, null);
                 attempt += 1;
                 continue;
             }
@@ -161,25 +208,50 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
 
         if (attempt < self.config.max_retries and self.isRetryableStatus(head.status) and self.allowRetry()) {
             const retry_after: ?zio.Duration = if (self.config.respect_retry_after)
-                parseRetryAfter(head.headers.get("Retry-After"))
+                parseRetryAfterFromHeaders(&head.headers)
             else
                 null;
 
-            // Drain small error body and release the connection BEFORE sleeping so
-            // backoff wait never pins a connection slot in the pool.
-            drainSmallBody(&ex);
+            // Drain small error body (bounded by 1s) and release the connection BEFORE sleeping
+            // so backoff wait never pins a connection slot or stalls on a slow error body.
+            const DrainOp = struct {
+                fn run(exchange: *Transport.Exchange) zio.Cancelable!void {
+                    exchange.drainSmallBody(drain_limit);
+                    if (exchange.unwrapReadError()) |read_err| {
+                        if (read_err == error.Canceled) return error.Canceled;
+                    }
+                    try zio.checkCancel();
+                }
+            };
+            zio.withTimeout(.{ .duration = retry_drain_timeout }, DrainOp.run, .{&ex}) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    ex.deinit();
+                    if (self.config.budget) |b| b.refundRetry();
+                    return error.Canceled;
+                },
+            };
             ex.deinit();
 
-            const delay = self.computeBackoff(attempt, retry_after);
-            try zio.sleep(delay);
+            try self.sleepBackoff(attempt, retry_after);
             attempt += 1;
             continue;
         }
 
-        // `receiveHead()` on the underlying Exchange is idempotent, so we return
-        // it directly without allocating a wrapper Exchange.
         return ex;
     }
+}
+
+fn sleepBackoff(self: *const RetryTransport, attempt: u8, retry_after: ?zio.Duration) zio.Cancelable!void {
+    const delay = self.computeBackoff(attempt, retry_after);
+    zio.sleep(delay) catch |err| {
+        if (self.config.budget) |b| b.refundRetry();
+        return err;
+    };
+}
+
+fn shouldDepositBudget(err: anyerror) bool {
+    return !Transport.isLocalClientError(err);
 }
 
 fn allowRetry(self: *const RetryTransport) bool {
@@ -198,6 +270,7 @@ fn isRetryableError(err: anyerror) bool {
     return switch (err) {
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
+        error.ConnectionAborted,
         error.BrokenPipe,
         error.EndOfStream,
         error.UnexpectedEof,
@@ -205,7 +278,7 @@ fn isRetryableError(err: anyerror) bool {
         error.TemporaryNameServerFailure,
         => true,
         // Explicit user cancellation (`error.Canceled`), TLS certificate failures,
-        // and invalid inputs must NEVER be retried.
+        // `error.CircuitOpen`, and invalid inputs are never retried.
         else => false,
     };
 }
@@ -230,41 +303,11 @@ fn computeBackoff(self: *const RetryTransport, attempt: u8, retry_after: ?zio.Du
     return .fromNanoseconds(half + jitter);
 }
 
-fn drainSmallBody(ex: *Transport.Exchange) void {
-    const r = ex.reader();
-    var buf: [512]u8 = undefined;
-    var drained: usize = 0;
-    while (drained < drain_limit) {
-        const n = r.readSliceShort(&buf) catch return;
-        if (n == 0) return;
-        drained += n;
-    }
-}
-
-/// Parses an RFC 9110 §10.2.3 `Retry-After` header value:
-/// - Non-negative integer delay-seconds (e.g. `"2"`)
-/// - HTTP-date (IMF-fixdate / RFC 850 / asctime)
-pub fn parseRetryAfter(raw_opt: ?[]const u8) ?zio.Duration {
-    const raw = raw_opt orelse return null;
-    const trimmed = std.mem.trim(u8, raw, " \t");
-    if (trimmed.len == 0) return null;
-
-    if (std.fmt.parseInt(u64, trimmed, 10)) |secs| {
-        return .fromSeconds(secs);
-    } else |_| {}
-
-    const target_epoch = http.parseHttpDate(trimmed) orelse return null;
+fn parseRetryAfterFromHeaders(headers: *const http.Headers) ?zio.Duration {
     const now_epoch: i64 = @intCast(zio.Timestamp.now(.real).toSeconds());
-    if (target_epoch <= now_epoch) return .zero;
-    return .fromSeconds(@intCast(target_epoch - now_epoch));
+    const secs = http.parseRetryAfterFromHeaders(headers, now_epoch) orelse return null;
+    return .fromSeconds(secs);
 }
-
-/// Re-exported alias for RFC 9110 §5.6.7 IMF-fixdate parsing.
-pub const parseImfFixdate = http.parseImfFixdate;
-
-// ===========================================================================
-// Unit Tests
-// ===========================================================================
 
 const Client = @import("Client.zig");
 const MockTransport = @import("testing/MockTransport.zig");
@@ -304,7 +347,7 @@ test "RetryTransport retries 503 and 429 for GET, honors Retry-After cap, and ne
         try std.testing.expectEqual(@as(usize, 3), mock.requests().len);
     }
 
-    // 2. Non-idempotent POST receiving 503 MUST NOT retry under default config
+    // 2. Non-idempotent POST receiving 503 does not retry under default config
     {
         var mock = MockTransport.init(gpa);
         defer mock.deinit();
@@ -356,59 +399,201 @@ test "RetryTransport retries 503 and 429 for GET, honors Retry-After cap, and ne
     }
 }
 
-test "parseRetryAfter and parseImfFixdate handle delay-seconds, HTTP-date, and invalid values" {
-    try std.testing.expectEqual(@as(?u64, 120), parseRetryAfter(" 120 ").?.toSeconds());
-    try std.testing.expectEqual(@as(?u64, 0), parseRetryAfter("0").?.toSeconds());
-    try std.testing.expectEqual(@as(?zio.Duration, null), parseRetryAfter(""));
-    try std.testing.expectEqual(@as(?zio.Duration, null), parseRetryAfter("-5"));
-    try std.testing.expectEqual(@as(?zio.Duration, null), parseRetryAfter("not-a-date"));
+test "parseRetryAfterFromHeaders computes server Date skew and rejects malformed values" {
+    const gpa = std.testing.allocator;
+    var hdrs: http.Headers = .empty;
+    defer hdrs.deinit(gpa);
+    try hdrs.append(gpa, "Date", "Sun, 06 Nov 1994 08:49:30 GMT");
+    try hdrs.append(gpa, "Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT");
+    try std.testing.expectEqual(@as(?u64, 7), parseRetryAfterFromHeaders(&hdrs).?.toSeconds());
 
-    // RFC 9110 §5.6.7 canonical example: Sun, 06 Nov 1994 08:49:37 GMT == 784111777
-    try std.testing.expectEqual(@as(?i64, 784111777), parseImfFixdate("Sun, 06 Nov 1994 08:49:37 GMT"));
-    // Invalid date (Feb 30) rejected
-    try std.testing.expectEqual(@as(?i64, null), parseImfFixdate("Sun, 30 Feb 2025 08:49:37 GMT"));
-    // Past HTTP-date resolves to Duration.zero
-    try std.testing.expectEqual(@as(?u64, 0), parseRetryAfter("Sun, 06 Nov 1994 08:49:37 GMT").?.toSeconds());
+    try hdrs.set(gpa, "Retry-After", " 120 ");
+    try std.testing.expectEqual(@as(?u64, 120), parseRetryAfterFromHeaders(&hdrs).?.toSeconds());
+
+    try hdrs.set(gpa, "Retry-After", "-5");
+    try std.testing.expectEqual(@as(?zio.Duration, null), parseRetryAfterFromHeaders(&hdrs));
 }
 
-test "RetryBudget sheds retries when exhausted and TemporaryNameServerFailure is retryable" {
+test "RetryTransport retries transient network errors, skips non-retryable and streaming, and credits POST in RetryBudget" {
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{});
     defer rt.deinit();
 
-    // Verify transient DNS failure is classified as retryable.
-    try std.testing.expect(isRetryableError(error.TemporaryNameServerFailure));
-    try std.testing.expect(!isRetryableError(error.UnknownHostName));
+    // 1. Retries open_err (ConnectionRefused) and head_err (Timeout) -> 200 OK
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .open_err = error.ConnectionRefused });
+        try mock.pushResponse(.{ .head_err = error.Timeout });
+        try mock.pushResponse(.{ .status = .ok, .body = "ok" });
 
-    var mock = MockTransport.init(gpa);
-    defer mock.deinit();
+        var retry = RetryTransport.init(mock.transport(), .{
+            .max_retries = 3,
+            .initial_backoff = .fromMilliseconds(1),
+            .max_backoff = .fromMilliseconds(2),
+        });
+        var client = Client.initWithTransport(gpa, rt.io(), retry.transport(), .{});
+        defer client.deinit();
 
-    // Budget starts with only 1 retry worth of tokens (capacity=10, withdraw=10, deposit=0, refill=0).
-    var budget = RetryBudget.init(.{
-        .capacity = 10,
-        .deposit_per_request = 0,
-        .withdraw_per_retry = 10,
-        .min_retries_per_sec = 0,
-    });
+        var res = try client.get("http://api.example.com/net");
+        defer res.deinit();
+        try std.testing.expectEqualStrings("ok", res.body);
+        try std.testing.expectEqual(@as(usize, 3), mock.requests().len);
+    }
 
-    // Server returns 503 three times in a row.
-    try mock.pushResponse(.{ .status = .service_unavailable, .body = "busy 1" });
-    try mock.pushResponse(.{ .status = .service_unavailable, .body = "busy 2" });
-    try mock.pushResponse(.{ .status = .ok, .body = "should not reach" });
+    // 2. Non-retryable error (UnknownHostName) stops immediately; streaming body is never retried
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .open_err = error.UnknownHostName });
+        try mock.pushResponse(.{ .status = .service_unavailable });
 
-    var retry_tr = RetryTransport.init(mock.transport(), .{
-        .max_retries = 3,
-        .initial_backoff = .fromMilliseconds(1),
-        .budget = &budget,
-    });
-    var client = Client.initWithTransport(gpa, rt.io(), retry_tr.transport(), .{});
-    defer client.deinit();
+        var retry = RetryTransport.init(mock.transport(), .{
+            .max_retries = 3,
+            .initial_backoff = .fromMilliseconds(1),
+        });
+        var client = Client.initWithTransport(gpa, rt.io(), retry.transport(), .{});
+        defer client.deinit();
 
-    // Primary attempt + 1 budgeted retry = 2 total attempts (second retry shed by budget!).
-    var res = try client.get("http://api.example.com/data");
-    defer res.deinit();
+        try std.testing.expectError(error.UnknownHostName, client.get("http://bad.example.com/"));
+        try std.testing.expectEqual(@as(usize, 1), mock.requests().len);
 
-    try std.testing.expectEqual(http.Status.service_unavailable, res.status);
-    try std.testing.expectEqualStrings("busy 2", res.body);
-    try std.testing.expectEqual(@as(usize, 2), mock.requests().len);
+        var pending = try client.open(.{
+            .method = .PUT,
+            .url = "http://api.example.com/stream",
+            .body = .stream_chunked,
+        });
+        defer pending.deinit();
+        var stream = try pending.receiveHead();
+        defer stream.deinit();
+        try std.testing.expectEqual(http.Status.service_unavailable, stream.status());
+        try std.testing.expectEqual(@as(usize, 2), mock.requests().len);
+    }
+
+    // 3. Non-eligible primary POST still deposits RetryBudget tokens, while CircuitOpen does not
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .status = .ok, .body = "created" });
+        try mock.pushResponse(.{ .open_err = error.CircuitOpen });
+
+        var budget = RetryBudget.init(.{
+            .capacity = 20,
+            .deposit_per_request = 10,
+            .withdraw_per_retry = 10,
+            .min_retries_per_sec = 0,
+        });
+        // Drain initial capacity via public API.
+        try std.testing.expect(budget.tryConsumeRetry());
+        try std.testing.expect(budget.tryConsumeRetry());
+        try std.testing.expectEqual(@as(u64, 0), budget.availableTokens());
+
+        var retry = RetryTransport.init(mock.transport(), .{
+            .max_retries = 2,
+            .initial_backoff = .fromMilliseconds(1),
+            .budget = &budget,
+        });
+        var client = Client.initWithTransport(gpa, rt.io(), retry.transport(), .{});
+        defer client.deinit();
+
+        var post_res = try client.fetch(.{ .method = .POST, .url = "http://api.example.com/p" });
+        defer post_res.deinit();
+        try std.testing.expectEqual(@as(u64, 10), budget.availableTokens());
+
+        try std.testing.expectError(error.CircuitOpen, client.get("http://api.example.com/down"));
+        try std.testing.expectEqual(@as(u64, 10), budget.availableTokens());
+    }
+}
+
+test "RetryBudget sheds retries when exhausted, refills over time, and refunds on cancel" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. Sheds retries once budget drops below withdraw_per_retry
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+
+        var budget = RetryBudget.init(.{
+            .capacity = 10,
+            .deposit_per_request = 0,
+            .withdraw_per_retry = 10,
+            .min_retries_per_sec = 0,
+        });
+
+        try mock.pushResponse(.{ .status = .service_unavailable, .body = "busy 1" });
+        try mock.pushResponse(.{ .status = .service_unavailable, .body = "busy 2" });
+        try mock.pushResponse(.{ .status = .ok, .body = "should not reach" });
+
+        var retry_tr = RetryTransport.init(mock.transport(), .{
+            .max_retries = 3,
+            .initial_backoff = .fromMilliseconds(1),
+            .budget = &budget,
+        });
+        var client = Client.initWithTransport(gpa, rt.io(), retry_tr.transport(), .{});
+        defer client.deinit();
+
+        var res = try client.get("http://api.example.com/data");
+        defer res.deinit();
+
+        try std.testing.expectEqual(http.Status.service_unavailable, res.status);
+        try std.testing.expectEqualStrings("busy 2", res.body);
+        try std.testing.expectEqual(@as(usize, 2), mock.requests().len);
+    }
+
+    // 2. Time-based refill preserves fractional progress across frequent checks
+    {
+        var budget = RetryBudget.init(.{
+            .capacity = 50,
+            .deposit_per_request = 0,
+            .withdraw_per_retry = 10,
+            .min_retries_per_sec = 5, // 50 tokens/sec -> 1 token / 20ms
+        });
+        while (budget.tryConsumeRetry()) {}
+        try std.testing.expectEqual(@as(u64, 0), budget.availableTokens());
+
+        for (0..5) |_| {
+            try zio.sleep(.fromMilliseconds(10));
+            _ = budget.availableTokens();
+        }
+        try std.testing.expect(budget.availableTokens() >= 1);
+    }
+
+    // 3. Cancellation during backoff sleep refunds the withdrawn retry token
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .status = .service_unavailable });
+
+        var budget = RetryBudget.init(.{
+            .capacity = 10,
+            .deposit_per_request = 0,
+            .withdraw_per_retry = 10,
+            .min_retries_per_sec = 0,
+        });
+
+        var retry_tr = RetryTransport.init(mock.transport(), .{
+            .max_retries = 2,
+            .initial_backoff = .fromSeconds(5),
+            .max_backoff = .fromSeconds(5),
+            .budget = &budget,
+        });
+
+        const Op = struct {
+            fn run(tr: Transport) !void {
+                var ex = try tr.openExchange(.{
+                    .method = .GET,
+                    .origin = .initNet(.http, "cancel.example", 80),
+                    .target = "/",
+                });
+                ex.deinit();
+            }
+        };
+        try std.testing.expectError(
+            error.Timeout,
+            zio.withTimeout(.{ .duration = .fromMilliseconds(20) }, Op.run, .{retry_tr.transport()}),
+        );
+        try std.testing.expectEqual(@as(u64, 10), budget.availableTokens());
+    }
 }

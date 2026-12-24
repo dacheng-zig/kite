@@ -19,17 +19,7 @@ const Origin = http.Origin;
 const Header = http.Header;
 const Headers = http.Headers;
 
-pub const Version = enum {
-    http1_0,
-    http1_1,
-
-    pub fn text(self: Version) []const u8 {
-        return switch (self) {
-            .http1_0 => "HTTP/1.0",
-            .http1_1 => "HTTP/1.1",
-        };
-    }
-};
+pub const Version = http.Version;
 
 pub const RequestFraming = union(enum) {
     none,
@@ -59,38 +49,51 @@ pub const RequestHead = struct {
 pub const RequestEncodeError = error{
     InvalidMethod,
     InvalidRequestTarget,
+    InvalidHost,
+    DuplicateHostHeader,
     ManagedHeaderConflict,
 } || http.HeaderError || Writer.Error;
 
 /// Serializes an HTTP/1.1 request-line, canonical Host/framing headers,
 /// caller headers, and terminating CRLF to `w`.
 ///
-/// Validates method, target, and all headers upfront before writing a single byte so
-/// malformed input never leaks partial bytes onto a connection.
+/// Validates method, target, origin (when Host is auto-generated), and all headers
+/// upfront before writing a single byte.
 pub fn writeRequestHead(w: *Writer, req: RequestHead) RequestEncodeError!void {
-    http.validateHeaderName(req.method.name()) catch return error.InvalidMethod;
+    if (!http.isToken(req.method.name())) return error.InvalidMethod;
     const target = if (req.target.len == 0) "/" else req.target;
     try validateRequestTarget(req.method, target);
 
-    var has_host = false;
-    var has_connection = false;
+    var host_count: usize = 0;
+    var has_connection_close = false;
     var has_expect = false;
     for (req.headers) |h| {
         try http.validateHeaderName(h.name);
         try http.validateHeaderValue(h.value);
-        if (std.ascii.eqlIgnoreCase(h.name, "Host")) has_host = true;
-        if (std.ascii.eqlIgnoreCase(h.name, "Connection")) has_connection = true;
-        if (std.ascii.eqlIgnoreCase(h.name, "Expect")) has_expect = true;
+        if (std.ascii.eqlIgnoreCase(h.name, "Host")) {
+            host_count += 1;
+            if (host_count > 1) return error.DuplicateHostHeader;
+            try validateHostHeaderValue(h.value);
+        }
+        if (std.ascii.eqlIgnoreCase(h.name, "Connection") and http.headerValueHasToken(h.value, "close")) {
+            has_connection_close = true;
+        }
+        if (std.ascii.eqlIgnoreCase(h.name, "Expect") and http.headerValueHasToken(h.value, "100-continue")) {
+            has_expect = true;
+        }
         if (std.ascii.eqlIgnoreCase(h.name, "Content-Length") or
             std.ascii.eqlIgnoreCase(h.name, "Transfer-Encoding"))
         {
             return error.ManagedHeaderConflict;
         }
     }
+    if (host_count == 0) {
+        req.origin.validate() catch return error.InvalidHost;
+    }
 
     try w.print("{s} {s} HTTP/1.1\r\n", .{ req.method.name(), target });
 
-    if (!has_host) {
+    if (host_count == 0) {
         try w.writeAll("Host: ");
         try req.origin.writeHostHeader(w);
         try w.writeAll("\r\n");
@@ -98,8 +101,6 @@ pub fn writeRequestHead(w: *Writer, req: RequestHead) RequestEncodeError!void {
 
     switch (req.framing) {
         .none => {
-            // Many HTTP/1.1 servers and proxies expect explicit Content-Length: 0
-            // on body-bearing methods even when the payload is empty.
             if (req.method.expectsContentLengthZero()) {
                 try w.writeAll("Content-Length: 0\r\n");
             }
@@ -112,7 +113,7 @@ pub fn writeRequestHead(w: *Writer, req: RequestHead) RequestEncodeError!void {
         },
     }
 
-    if (req.close_connection and !has_connection) {
+    if (req.close_connection and !has_connection_close) {
         try w.writeAll("Connection: close\r\n");
     }
 
@@ -127,22 +128,56 @@ pub fn writeRequestHead(w: *Writer, req: RequestHead) RequestEncodeError!void {
     try w.writeAll("\r\n");
 }
 
+fn validateHostHeaderValue(value: []const u8) error{InvalidHost}!void {
+    if (value.len == 0) return error.InvalidHost;
+    // RFC 9110 §7.2: Host = uri-host [ ":" port ]
+    var host_part = value;
+    if (value[0] == '[') {
+        const close = std.mem.findScalar(u8, value, ']') orelse return error.InvalidHost;
+        host_part = value[0 .. close + 1];
+        const rest = value[close + 1 ..];
+        if (rest.len > 0) {
+            if (rest[0] != ':') return error.InvalidHost;
+            const port = http.parseDigits(u16, rest[1..]) orelse return error.InvalidHost;
+            if (port == 0) return error.InvalidHost;
+        }
+    } else if (std.mem.findScalarLast(u8, value, ':')) |colon| {
+        if (std.mem.findScalar(u8, value[0..colon], ':') != null) return error.InvalidHost;
+        host_part = value[0..colon];
+        const port = http.parseDigits(u16, value[colon + 1 ..]) orelse return error.InvalidHost;
+        if (port == 0) return error.InvalidHost;
+    }
+    http.validateUriHost(host_part) catch return error.InvalidHost;
+}
+
 fn validateRequestTarget(method: Method, target: []const u8) error{InvalidRequestTarget}!void {
     if (target.len == 0) return error.InvalidRequestTarget;
     if (std.mem.eql(u8, target, "*")) {
         if (!method.eql(.OPTIONS)) return error.InvalidRequestTarget;
         return;
     }
-    // Allow origin-form ("/..."), absolute-form ("http://..." for HTTP proxies),
-    // and authority-form ("host:port" for CONNECT tunnels).
-    const valid_prefix = target[0] == '/' or
-        std.mem.startsWith(u8, target, "http://") or
-        method.eql(.CONNECT);
-    if (!valid_prefix) return error.InvalidRequestTarget;
     for (target) |c| {
-        // Disallow whitespace, CTLs, CR/LF, and '#' (URI fragments are never sent on the wire).
         if (c <= 0x20 or c >= 0x7F or c == '#') return error.InvalidRequestTarget;
     }
+    if (method.eql(.CONNECT)) {
+        // RFC 9112 §3.2.3: authority-form must be `uri-host ":" port`.
+        const colon = std.mem.findScalarLast(u8, target, ':') orelse return error.InvalidRequestTarget;
+        if (colon == 0 or colon + 1 >= target.len) return error.InvalidRequestTarget;
+        http.validateUriHost(target[0..colon]) catch return error.InvalidRequestTarget;
+        const port = http.parseDigits(u16, target[colon + 1 ..]) orelse return error.InvalidRequestTarget;
+        if (port == 0) return error.InvalidRequestTarget;
+        return;
+    }
+    if (target[0] == '/') return;
+    if (std.ascii.startsWithIgnoreCase(target, "http://")) {
+        if (target.len == "http://".len or target["http://".len] == '/') return error.InvalidRequestTarget;
+        return;
+    }
+    if (std.ascii.startsWithIgnoreCase(target, "https://")) {
+        if (target.len == "https://".len or target["https://".len] == '/') return error.InvalidRequestTarget;
+        return;
+    }
+    return error.InvalidRequestTarget;
 }
 
 /// Framed HTTP/1.1 request body writer supporting none, fixed Content-Length,
@@ -150,10 +185,12 @@ fn validateRequestTarget(method: Method, target: []const u8) error{InvalidReques
 ///
 /// Initialize in-place via `init()` so internal `std.Io.Writer` pointers stay valid.
 pub const BodyWriter = struct {
+    const State = enum { open, finished, failed };
+
     underlying: *Writer,
     framing: RequestFraming,
     bytes_written: u64 = 0,
-    finished: bool = false,
+    state: State = .open,
     err: ?WriteError = null,
     interface: Writer,
 
@@ -167,10 +204,9 @@ pub const BodyWriter = struct {
     };
 
     pub fn init(self: *BodyWriter, underlying: *Writer, framing: RequestFraming, buffer: []u8) void {
-        // Only chunked encoding benefits from a local coalescing buffer (combining
-        // small writes into fewer chunks). Fixed-length and bodiless requests write
-        // straight through to the already-buffered underlying writer so length
-        // overflows or forbidden body writes are caught immediately on write().
+        // Only `.chunked` buffers into `buffer` to coalesce chunk headers; `.none` and
+        // `.content_length` pass straight through so `.none` rejects writes immediately
+        // instead of buffering them silently and fixed bodies avoid double-buffering.
         const effective_buf: []u8 = switch (framing) {
             .chunked => buffer,
             .none, .content_length => &.{},
@@ -179,7 +215,7 @@ pub const BodyWriter = struct {
             .underlying = underlying,
             .framing = framing,
             .bytes_written = 0,
-            .finished = false,
+            .state = .open,
             .err = null,
             .interface = .{
                 .vtable = &.{
@@ -198,7 +234,7 @@ pub const BodyWriter = struct {
             .underlying = underlying,
             .framing = .none,
             .bytes_written = 0,
-            .finished = false,
+            .state = .failed,
             .err = error.EarlyResponse,
             .interface = .{
                 .vtable = &.{
@@ -210,14 +246,17 @@ pub const BodyWriter = struct {
         };
     }
 
-    /// Flushes buffered body data and writes framing terminators (e.g. `0\r\n\r\n`
-    /// for chunked) or verifies exact byte count (for fixed Content-Length).
-    /// Idempotent once completed successfully.
+    /// Flushes buffered body data and writes framing terminators (`0\r\n\r\n` for chunked)
+    /// or verifies exact byte count (for fixed Content-Length). Idempotent once completed.
     pub fn finish(self: *BodyWriter) WriteError!void {
-        if (self.finished) return;
-        if (self.err) |e| return e;
+        switch (self.state) {
+            .finished => return,
+            .failed => return self.err orelse error.WriteFailed,
+            .open => {},
+        }
 
         self.interface.flush() catch {
+            self.state = .failed;
             return self.err orelse error.WriteFailed;
         };
 
@@ -225,12 +264,14 @@ pub const BodyWriter = struct {
             .none => {},
             .content_length => |expected| {
                 if (self.bytes_written != expected) {
+                    self.state = .failed;
                     self.err = error.ContentLengthMismatch;
                     return error.ContentLengthMismatch;
                 }
             },
             .chunked => {
                 self.underlying.writeAll("0\r\n\r\n") catch {
+                    self.state = .failed;
                     self.err = error.WriteFailed;
                     return error.WriteFailed;
                 };
@@ -238,55 +279,53 @@ pub const BodyWriter = struct {
         }
 
         self.underlying.flush() catch {
+            self.state = .failed;
             self.err = error.WriteFailed;
             return error.WriteFailed;
         };
-        self.finished = true;
+        // Detach buffer so any post-finish write immediately hits `drainImpl`.
+        self.interface.buffer = &.{};
+        self.interface.end = 0;
+        self.state = .finished;
+    }
+
+    fn fail(self: *BodyWriter, e: WriteError) Writer.Error {
+        self.state = .failed;
+        self.err = e;
+        return error.WriteFailed;
     }
 
     fn drainImpl(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const self: *BodyWriter = @alignCast(@fieldParentPtr("interface", w));
-        if (self.finished) {
-            self.err = error.AlreadyFinished;
-            return error.WriteFailed;
-        }
-        if (self.err != null) return error.WriteFailed;
+        const buffered = w.buffered();
+        const data_len: u64 = Writer.countSplat(data, splat);
+        const total = std.math.add(u64, buffered.len, data_len) catch return self.fail(error.ContentLengthExceeded);
 
-        // Calculate total payload bytes to emit in this drain call.
-        const buffered = w.buffer[0..w.end];
-        var data_len: u64 = 0;
-        if (data.len > 1) {
-            for (data[0 .. data.len - 1]) |slice| data_len += slice.len;
+        switch (self.state) {
+            .finished => {
+                // Allow harmless 0-byte `flush()` after `finish()` without poisoning state.
+                if (total == 0) return 0;
+                return self.fail(error.AlreadyFinished);
+            },
+            .failed => return error.WriteFailed,
+            .open => {},
         }
-        const last = data[data.len - 1];
-        data_len += @as(u64, last.len) * splat;
-        const total = buffered.len + data_len;
 
         if (total == 0) return 0;
 
         switch (self.framing) {
-            .none => {
-                self.err = error.BodyNotAllowed;
-                return error.WriteFailed;
-            },
+            .none => return self.fail(error.BodyNotAllowed),
             .content_length => |expected| {
                 if (total > expected - self.bytes_written) {
-                    self.err = error.ContentLengthExceeded;
-                    return error.WriteFailed;
+                    return self.fail(error.ContentLengthExceeded);
                 }
                 try self.writeSegments(buffered, data, splat);
                 self.bytes_written += total;
             },
             .chunked => {
-                self.underlying.print("{x}\r\n", .{total}) catch {
-                    self.err = error.WriteFailed;
-                    return error.WriteFailed;
-                };
+                self.underlying.print("{x}\r\n", .{total}) catch return self.fail(error.WriteFailed);
                 try self.writeSegments(buffered, data, splat);
-                self.underlying.writeAll("\r\n") catch {
-                    self.err = error.WriteFailed;
-                    return error.WriteFailed;
-                };
+                self.underlying.writeAll("\r\n") catch return self.fail(error.WriteFailed);
                 self.bytes_written += total;
             },
         }
@@ -297,29 +336,18 @@ pub const BodyWriter = struct {
 
     fn writeSegments(self: *BodyWriter, buffered: []const u8, data: []const []const u8, splat: usize) Writer.Error!void {
         if (buffered.len > 0) {
-            self.underlying.writeAll(buffered) catch {
-                self.err = error.WriteFailed;
-                return error.WriteFailed;
-            };
+            self.underlying.writeAll(buffered) catch return self.fail(error.WriteFailed);
         }
         if (data.len > 1) {
             for (data[0 .. data.len - 1]) |slice| {
                 if (slice.len > 0) {
-                    self.underlying.writeAll(slice) catch {
-                        self.err = error.WriteFailed;
-                        return error.WriteFailed;
-                    };
+                    self.underlying.writeAll(slice) catch return self.fail(error.WriteFailed);
                 }
             }
         }
         const last = data[data.len - 1];
         if (last.len > 0 and splat > 0) {
-            for (0..splat) |_| {
-                self.underlying.writeAll(last) catch {
-                    self.err = error.WriteFailed;
-                    return error.WriteFailed;
-                };
-            }
+            self.underlying.splatBytesAll(last, splat) catch return self.fail(error.WriteFailed);
         }
     }
 };
@@ -380,6 +408,8 @@ pub const ContinueResult = union(enum) {
 
 /// Reads either a `100 Continue` signal or an early final response head when
 /// `Expect: 100-continue` was sent. Other 1xx responses (e.g. 103) are skipped.
+///
+/// Precondition: `r` must have a non-empty buffer (`r.buffer.len > 0`) for `peekGreedy(1)`.
 pub fn readContinueOrFinalHead(
     gpa: Allocator,
     r: *Reader,
@@ -391,9 +421,8 @@ pub fn readContinueOrFinalHead(
 
 /// Reads and validates an HTTP/1.1 response head from `r`.
 ///
-/// Automatically skips non-101 `1xx` informational responses (such as
-/// `100 Continue` and `103 Early Hints`), enforces memory limits, and resolves
-/// exact body framing and keep-alive eligibility per RFC 9112 §6.3.
+/// Precondition: `r` must have a non-empty buffer (`r.buffer.len > 0`) for `peekGreedy(1)`.
+/// Skips non-101 `1xx` responses (e.g. `100`, `103`) and resolves framing/keep-alive per RFC 9112 §6.3.
 pub fn readResponseHead(
     gpa: Allocator,
     r: *Reader,
@@ -413,19 +442,23 @@ fn readResponseHeadInternal(
     opts: ParseOptions,
     stop_on_100: bool,
 ) ParseHeadError!ContinueResult {
+    var line_stack: [1024]u8 = undefined;
+    var line_bfa: std.heap.BufferFirstAllocator = .init(&line_stack, gpa);
+    const line_alloc = line_bfa.allocator();
+
     var line_buf: std.ArrayList(u8) = .empty;
-    defer line_buf.deinit(gpa);
+    defer line_buf.deinit(line_alloc);
 
     var total_bytes: usize = 0;
     var info_count: u8 = 0;
 
     while (true) {
-        try readCrLfLine(gpa, r, &line_buf, &total_bytes, opts.max_header_bytes);
+        try readCrLfLine(line_alloc, r, &line_buf, &total_bytes, opts.max_header_bytes);
         const status_line = try parseStatusLine(line_buf.items);
 
         // Skip intermediate 1xx responses (e.g. 100 Continue, 103 Early Hints),
         // but return 101 Switching Protocols directly to the caller.
-        if (status_line.status.isInformational() and status_line.status != .switching_protocols) {
+        if (http.statusIsInformational(status_line.status) and status_line.status != .switching_protocols) {
             if (info_count >= opts.max_informational_responses) {
                 return error.TooManyInformationalResponses;
             }
@@ -434,7 +467,7 @@ fn readResponseHeadInternal(
             // Drain informational headers until the terminating empty line.
             var info_headers: usize = 0;
             while (true) {
-                try readCrLfLine(gpa, r, &line_buf, &total_bytes, opts.max_header_bytes);
+                try readCrLfLine(line_alloc, r, &line_buf, &total_bytes, opts.max_header_bytes);
                 if (line_buf.items.len == 0) break;
                 if (info_headers >= opts.max_headers) return error.TooManyHeaders;
                 info_headers += 1;
@@ -453,7 +486,7 @@ fn readResponseHeadInternal(
         errdefer headers.deinit(gpa);
 
         while (true) {
-            try readCrLfLine(gpa, r, &line_buf, &total_bytes, opts.max_header_bytes);
+            try readCrLfLine(line_alloc, r, &line_buf, &total_bytes, opts.max_header_bytes);
             if (line_buf.items.len == 0) break;
             if (headers.len() >= opts.max_headers) return error.TooManyHeaders;
 
@@ -492,9 +525,9 @@ fn parseStatusLine(line: []const u8) ParseHeadError!ParsedStatusLine {
     if (line.len < 12) return error.InvalidStatusLine;
 
     const version: Version = if (std.mem.eql(u8, line[0..9], "HTTP/1.1 "))
-        .http1_1
+        .@"HTTP/1.1"
     else if (std.mem.eql(u8, line[0..9], "HTTP/1.0 "))
-        .http1_0
+        .@"HTTP/1.0"
     else
         return error.InvalidStatusLine;
 
@@ -505,7 +538,7 @@ fn parseStatusLine(line: []const u8) ParseHeadError!ParsedStatusLine {
     const raw_code: u16 = (@as(u16, digits[0] - '0') * 100) +
         (@as(u16, digits[1] - '0') * 10) +
         @as(u16, digits[2] - '0');
-    const status = try Status.fromInt(raw_code);
+    const status = try http.statusFromInt(raw_code);
 
     const reason: []const u8 = if (line.len == 12)
         ""
@@ -536,20 +569,10 @@ fn splitHeaderLine(line: []const u8) ParseHeadError!Header {
         return error.InvalidHeaderLine;
     }
     const colon = std.mem.findScalar(u8, line, ':') orelse return error.InvalidHeaderLine;
-    const raw_name = line[0..colon];
-    const raw_value = trimOws(line[colon + 1 ..]);
     return .{
-        .name = raw_name,
-        .value = raw_value,
+        .name = line[0..colon],
+        .value = http.trimOws(line[colon + 1 ..]),
     };
-}
-
-fn trimOws(slice: []const u8) []const u8 {
-    var start: usize = 0;
-    while (start < slice.len and (slice[start] == ' ' or slice[start] == '\t')) : (start += 1) {}
-    var end: usize = slice.len;
-    while (end > start and (slice[end - 1] == ' ' or slice[end - 1] == '\t')) : (end -= 1) {}
-    return slice[start..end];
 }
 
 /// Reads a single strict CRLF-terminated line into `out` (stripping `\r\n`).
@@ -589,13 +612,13 @@ fn readCrLfLine(
                 return error.InvalidHeaderLine;
             }
 
-            // Saw '\r'; next byte MUST be '\n'.
+            // Saw '\r'; next byte MUST be '\n'. Check cap BEFORE blocking on the next byte.
+            if (total_bytes.* >= max_total_bytes) return error.HeadersTooLarge;
             const next = r.takeByte() catch |err| switch (err) {
                 error.EndOfStream => return error.UnexpectedEof,
                 error.ReadFailed => return error.ReadFailed,
             };
             total_bytes.* += 1;
-            if (total_bytes.* > max_total_bytes) return error.HeadersTooLarge;
             if (next != '\n') return error.InvalidHeaderLine;
             return;
         }
@@ -627,17 +650,13 @@ fn resolveFramingAndKeepAlive(
     var conn_keep_alive = false;
     var conn_it = headers.valueIterator("Connection");
     while (conn_it.next()) |val| {
-        var tok_it = std.mem.splitScalar(u8, val, ',');
-        while (tok_it.next()) |raw_tok| {
-            const tok = trimOws(raw_tok);
-            if (std.ascii.eqlIgnoreCase(tok, "close")) conn_close = true;
-            if (std.ascii.eqlIgnoreCase(tok, "keep-alive")) conn_keep_alive = true;
-        }
+        if (http.headerValueHasToken(val, "close")) conn_close = true;
+        if (http.headerValueHasToken(val, "keep-alive")) conn_keep_alive = true;
     }
 
     var keep_alive = switch (version) {
-        .http1_1 => !conn_close,
-        .http1_0 => conn_keep_alive and !conn_close,
+        .@"HTTP/1.1" => !conn_close,
+        .@"HTTP/1.0" => conn_keep_alive and !conn_close,
     };
 
     const has_te = headers.has("Transfer-Encoding");
@@ -646,12 +665,20 @@ fn resolveFramingAndKeepAlive(
     // Priority 1: HEAD responses, 1xx / 204 / 304, and 2xx CONNECT tunnel responses
     // never carry a message body (RFC 9112 §6.3).
     if (request_method.forbidsResponseBody() or
-        status.forbidsResponseBody() or
-        (request_method.eql(.CONNECT) and status.isSuccess()))
+        http.statusForbidsResponseBody(status) or
+        (request_method.eql(.CONNECT) and http.statusIsSuccess(status)))
     {
         if (status == .switching_protocols or request_method.eql(.CONNECT)) keep_alive = false;
-        // Conservatively disable reuse if a bodyless status anomalously advertises TE.
-        if (status.forbidsResponseBody() and has_te) keep_alive = false;
+        // Conservatively disable reuse if a bodyless status anomalously advertises TE or non-zero CL.
+        if (http.statusForbidsResponseBody(status) and has_te) keep_alive = false;
+        // RFC 9110 §15.4.5 permits 304 to carry the original representation's Content-Length;
+        // 204 must not carry a non-zero Content-Length, so disable reuse conservatively.
+        if (status == .no_content and has_cl) {
+            var cl_it = headers.valueIterator("Content-Length");
+            while (cl_it.next()) |val| {
+                if (http.parseDigits(u64, http.trimOws(val)) != 0) keep_alive = false;
+            }
+        }
         return .{
             .framing = .none,
             .keep_alive = keep_alive,
@@ -663,14 +690,15 @@ fn resolveFramingAndKeepAlive(
         return error.ConflictingFraming;
     }
 
-    // Priority 3: Transfer-Encoding must terminate in a single `chunked` coding.
+    // Priority 3: Transfer-Encoding (HTTP/1.1 only; must terminate in a single `chunked` coding).
     if (has_te) {
+        if (version == .@"HTTP/1.0") return error.UnsupportedTransferEncoding;
         var coding_count: usize = 0;
         var te_it = headers.valueIterator("Transfer-Encoding");
         while (te_it.next()) |val| {
             var tok_it = std.mem.splitScalar(u8, val, ',');
             while (tok_it.next()) |raw_tok| {
-                const tok = trimOws(raw_tok);
+                const tok = http.trimOws(raw_tok);
                 if (tok.len == 0) continue;
                 coding_count += 1;
                 if (!std.ascii.eqlIgnoreCase(tok, "chunked")) {
@@ -693,8 +721,8 @@ fn resolveFramingAndKeepAlive(
         while (cl_it.next()) |val| {
             var tok_it = std.mem.splitScalar(u8, val, ',');
             while (tok_it.next()) |raw_tok| {
-                const tok = trimOws(raw_tok);
-                const parsed = parseDecimalU64(tok) orelse return error.InvalidContentLength;
+                const tok = http.trimOws(raw_tok);
+                const parsed = http.parseDigits(u64, tok) orelse return error.InvalidContentLength;
                 if (resolved_len) |prev| {
                     if (prev != parsed) return error.ConflictingContentLength;
                 } else {
@@ -714,17 +742,6 @@ fn resolveFramingAndKeepAlive(
         .framing = .close_delimited,
         .keep_alive = false,
     };
-}
-
-fn parseDecimalU64(raw: []const u8) ?u64 {
-    if (raw.len == 0) return null;
-    var value: u64 = 0;
-    for (raw) |c| {
-        if (!std.ascii.isDigit(c)) return null;
-        value = std.math.mul(u64, value, 10) catch return null;
-        value = std.math.add(u64, value, c - '0') catch return null;
-    }
-    return value;
 }
 
 /// Streaming HTTP/1.1 response body reader implementing `std.Io.Reader`.
@@ -765,6 +782,7 @@ pub const BodyReader = struct {
         failed,
     };
 
+    /// Precondition: `underlying` must have a non-empty buffer (`underlying.buffer.len > 0`).
     pub fn init(self: *BodyReader, underlying: *Reader, framing: ResponseFraming, buffer: []u8) void {
         const initial_state: State, const initial_rem: u64 = switch (framing) {
             .none => .{ .done, 0 },
@@ -819,7 +837,10 @@ pub const BodyReader = struct {
                     const n = self.underlying.stream(w, step_limit) catch |err| switch (err) {
                         error.EndOfStream => return self.fail(error.UnexpectedEof),
                         error.ReadFailed => return self.fail(error.ReadFailed),
-                        error.WriteFailed => return error.WriteFailed,
+                        error.WriteFailed => {
+                            self.state = .failed;
+                            return error.WriteFailed;
+                        },
                     };
                     self.remaining -= n;
                     if (self.remaining == 0) self.state = .done;
@@ -842,7 +863,10 @@ pub const BodyReader = struct {
                     const n = self.underlying.stream(w, step_limit) catch |err| switch (err) {
                         error.EndOfStream => return self.fail(error.UnexpectedEof),
                         error.ReadFailed => return self.fail(error.ReadFailed),
-                        error.WriteFailed => return error.WriteFailed,
+                        error.WriteFailed => {
+                            self.state = .failed;
+                            return error.WriteFailed;
+                        },
                     };
                     self.remaining -= n;
                     if (self.remaining == 0) {
@@ -870,7 +894,10 @@ pub const BodyReader = struct {
                             return error.EndOfStream;
                         },
                         error.ReadFailed => return self.fail(error.ReadFailed),
-                        error.WriteFailed => return error.WriteFailed,
+                        error.WriteFailed => {
+                            self.state = .failed;
+                            return error.WriteFailed;
+                        },
                     };
                     return n;
                 },
@@ -892,7 +919,8 @@ pub const BodyReader = struct {
         if (lf != '\n') return self.fail(error.MalformedChunk);
     }
 
-    /// Parses RFC 9112 §7.1 `chunk-size [ chunk-ext ] CRLF` without heap allocation.
+    /// Parses RFC 9112 §7.1 `chunk-size [ chunk-ext ] CRLF` without heap allocation,
+    /// scanning buffered chunks in bulk via `peekGreedy` (tolerates trailing BWS before CRLF).
     fn readChunkSizeLine(self: *BodyReader) Reader.StreamError!u64 {
         var size: u64 = 0;
         var digit_count: usize = 0;
@@ -901,77 +929,125 @@ pub const BodyReader = struct {
         var in_ext = false;
 
         while (true) {
-            const b = try self.takeUnderlyingByte();
-            bytes_read += 1;
-            if (bytes_read > max_chunk_line_bytes) return self.fail(error.MalformedChunk);
+            const avail = self.underlying.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => return self.fail(error.UnexpectedEof),
+                error.ReadFailed => return self.fail(error.ReadFailed),
+            };
 
-            if (b == '\r') {
-                const lf = try self.takeUnderlyingByte();
+            for (avail, 0..) |b, i| {
                 bytes_read += 1;
-                if (bytes_read > max_chunk_line_bytes or lf != '\n') {
-                    return self.fail(error.MalformedChunk);
+                if (bytes_read > max_chunk_line_bytes) return self.fail(error.MalformedChunk);
+
+                if (b == '\r') {
+                    if (i + 1 < avail.len) {
+                        bytes_read += 1;
+                        if (bytes_read > max_chunk_line_bytes or avail[i + 1] != '\n') {
+                            return self.fail(error.MalformedChunk);
+                        }
+                        self.underlying.toss(i + 2);
+                    } else {
+                        self.underlying.toss(i + 1);
+                        bytes_read += 1;
+                        if (bytes_read > max_chunk_line_bytes) return self.fail(error.MalformedChunk);
+                        const lf = try self.takeUnderlyingByte();
+                        if (lf != '\n') return self.fail(error.MalformedChunk);
+                    }
+                    if (digit_count == 0) return self.fail(error.InvalidChunkSize);
+                    return size;
                 }
-                if (digit_count == 0) return self.fail(error.InvalidChunkSize);
-                return size;
-            }
-            if (b == '\n') return self.fail(error.MalformedChunk);
+                if (b == '\n') return self.fail(error.MalformedChunk);
 
-            if (in_ext) {
-                // Reject NUL/control bytes inside chunk-ext.
-                if (b < 0x20 and b != '\t') return self.fail(error.MalformedChunk);
-                continue;
-            }
-
-            if (in_bws_or_ext) {
-                if (b == ';') {
-                    in_ext = true;
+                if (in_ext) {
+                    // Reject NUL, DEL, and control bytes inside chunk-ext.
+                    if ((b < 0x20 and b != '\t') or b == 0x7F) return self.fail(error.MalformedChunk);
                     continue;
                 }
-                if (b == ' ' or b == '\t') continue;
-                return self.fail(error.InvalidChunkSize);
-            }
 
-            if (hexValue(b)) |digit| {
-                digit_count += 1;
-                size = std.math.mul(u64, size, 16) catch return self.fail(error.ChunkTooLarge);
-                size = std.math.add(u64, size, digit) catch return self.fail(error.ChunkTooLarge);
-                continue;
-            }
+                if (in_bws_or_ext) {
+                    if (b == ';') {
+                        in_ext = true;
+                        continue;
+                    }
+                    if (b == ' ' or b == '\t') continue;
+                    return self.fail(error.InvalidChunkSize);
+                }
 
-            if (digit_count == 0) return self.fail(error.InvalidChunkSize);
+                if (hexValue(b)) |digit| {
+                    digit_count += 1;
+                    size = std.math.mul(u64, size, 16) catch return self.fail(error.ChunkTooLarge);
+                    size = std.math.add(u64, size, digit) catch return self.fail(error.ChunkTooLarge);
+                    continue;
+                }
 
-            if (b == ';') {
-                in_bws_or_ext = true;
-                in_ext = true;
-            } else if (b == ' ' or b == '\t') {
-                in_bws_or_ext = true;
-            } else {
-                return self.fail(error.InvalidChunkSize);
+                if (digit_count == 0) return self.fail(error.InvalidChunkSize);
+
+                if (b == ';') {
+                    in_bws_or_ext = true;
+                    in_ext = true;
+                } else if (b == ' ' or b == '\t') {
+                    in_bws_or_ext = true;
+                } else {
+                    return self.fail(error.InvalidChunkSize);
+                }
             }
+            self.underlying.toss(avail.len);
         }
     }
 
-    /// Consumes optional trailer-section lines until the terminating empty CRLF line.
+    /// Consumes and syntax-validates optional trailer-section field lines (RFC 9112 §7.1.2)
+    /// until the terminating empty CRLF line. Discards trailer values.
+    /// Precondition: `underlying.buffer.len > 0`.
     fn consumeTrailers(self: *BodyReader) Reader.StreamError!void {
         var total_bytes: usize = 0;
         var line_len: usize = 0;
+        var saw_colon = false;
 
         while (true) {
-            const b = try self.takeUnderlyingByte();
-            total_bytes += 1;
-            if (total_bytes > max_trailer_bytes) return self.fail(error.TrailersTooLarge);
+            const avail = self.underlying.peekGreedy(1) catch |err| switch (err) {
+                error.EndOfStream => return self.fail(error.UnexpectedEof),
+                error.ReadFailed => return self.fail(error.ReadFailed),
+            };
 
-            if (b == '\r') {
-                const lf = try self.takeUnderlyingByte();
-                total_bytes += 1;
-                if (total_bytes > max_trailer_bytes) return self.fail(error.TrailersTooLarge);
-                if (lf != '\n') return self.fail(error.MalformedChunk);
-                if (line_len == 0) return; // Final empty line terminates chunked body.
-                line_len = 0;
-                continue;
+            const scan_len = std.mem.findAny(u8, avail, "\r\n") orelse avail.len;
+            if (scan_len > max_trailer_bytes -| total_bytes) return self.fail(error.TrailersTooLarge);
+
+            // Validate field-name before ':' and field-value bytes after ':'.
+            for (avail[0..scan_len]) |b| {
+                if (!saw_colon) {
+                    if (b == ':') {
+                        if (line_len == 0) return self.fail(error.MalformedChunk);
+                        saw_colon = true;
+                    } else if (!http.isTchar(b)) {
+                        return self.fail(error.MalformedChunk);
+                    }
+                } else if (!http.isHeaderValueByte(b)) {
+                    return self.fail(error.MalformedChunk);
+                }
+                line_len += 1;
             }
-            if (b == '\n') return self.fail(error.MalformedChunk);
-            line_len += 1;
+            total_bytes += scan_len;
+
+            if (scan_len < avail.len) {
+                if (avail[scan_len] == '\n') return self.fail(error.MalformedChunk);
+                if (total_bytes + 2 > max_trailer_bytes) return self.fail(error.TrailersTooLarge);
+                total_bytes += 2;
+
+                if (scan_len + 1 < avail.len) {
+                    if (avail[scan_len + 1] != '\n') return self.fail(error.MalformedChunk);
+                    self.underlying.toss(scan_len + 2);
+                } else {
+                    self.underlying.toss(scan_len + 1);
+                    const lf = try self.takeUnderlyingByte();
+                    if (lf != '\n') return self.fail(error.MalformedChunk);
+                }
+
+                if (line_len == 0) return; // Terminating empty line.
+                if (!saw_colon) return self.fail(error.MalformedChunk);
+                line_len = 0;
+                saw_colon = false;
+            } else {
+                self.underlying.toss(scan_len);
+            }
         }
     }
 };
@@ -985,12 +1061,7 @@ fn hexValue(c: u8) ?u8 {
     };
 }
 
-// ===========================================================================
-// Unit Tests (pure in-memory, deterministic, including 1-byte fragmentation)
-// ===========================================================================
-
-/// Test helper: feeds an in-memory byte slice 1 byte per underlying read call
-/// to stress-test incremental parsing across worst-case TCP fragmentation.
+/// Feeds an in-memory byte slice 1 byte per read call to stress incremental parsing.
 const OneByteReader = struct {
     source: []const u8,
     pos: usize = 0,
@@ -1026,7 +1097,7 @@ test "writeRequestHead formats Host, framing headers, and rejects conflicts" {
 
     try writeRequestHead(&w, .{
         .method = .GET,
-        .origin = .{ .scheme = .https, .host = "example.com", .port = 443 },
+        .origin = .initNet(.https, "example.com", 443),
         .target = "/v1/items?a=1",
         .headers = &.{
             .{ .name = "Accept", .value = "application/json" },
@@ -1044,7 +1115,7 @@ test "writeRequestHead formats Host, framing headers, and rejects conflicts" {
     w = .fixed(&out_buf);
     try writeRequestHead(&w, .{
         .method = .POST,
-        .origin = .{ .scheme = .http, .host = "127.0.0.1", .port = 8080 },
+        .origin = .initNet(.http, "127.0.0.1", 8080),
         .target = "",
         .close_connection = true,
     });
@@ -1061,13 +1132,36 @@ test "writeRequestHead formats Host, framing headers, and rejects conflicts" {
     w = .fixed(&out_buf);
     try std.testing.expectError(error.InvalidRequestTarget, writeRequestHead(&w, .{
         .method = .GET,
-        .origin = .{ .scheme = .http, .host = "example.com", .port = 80 },
+        .origin = .initNet(.http, "example.com", 80),
         .target = "/page#frag",
     }));
     try std.testing.expectError(error.ManagedHeaderConflict, writeRequestHead(&w, .{
         .method = .POST,
-        .origin = .{ .scheme = .http, .host = "example.com", .port = 80 },
+        .origin = .initNet(.http, "example.com", 80),
         .headers = &.{.{ .name = "Content-Length", .value = "5" }},
+    }));
+    try std.testing.expectError(error.InvalidHost, writeRequestHead(&w, .{
+        .method = .GET,
+        .origin = .initNet(.http, "example.com", 80),
+        .headers = &.{.{ .name = "Host", .value = "bad host" }},
+    }));
+    try std.testing.expectError(error.InvalidRequestTarget, writeRequestHead(&w, .{
+        .method = .CONNECT,
+        .origin = .initNet(.http, "example.com", 443),
+        .target = "/bad:443",
+    }));
+    try std.testing.expectError(error.InvalidHost, writeRequestHead(&w, .{
+        .method = .GET,
+        .origin = .initNet(.http, "evil.com\r\nX-Injected: 1", 80),
+    }));
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+    try std.testing.expectError(error.DuplicateHostHeader, writeRequestHead(&w, .{
+        .method = .GET,
+        .origin = .initNet(.http, "example.com", 80),
+        .headers = &.{
+            .{ .name = "Host", .value = "a.example" },
+            .{ .name = "Host", .value = "b.example" },
+        },
     }));
 }
 
@@ -1103,14 +1197,30 @@ test "BodyWriter enforces Content-Length and encodes chunked framing" {
     try std.testing.expectError(error.WriteFailed, bw.interface.writeAll("x"));
     try std.testing.expectEqual(@as(?BodyWriter.WriteError, error.BodyNotAllowed), bw.err);
 
-    // Chunked encoding emits hex length + CRLF + payload + CRLF + 0\r\n\r\n
+    // Chunked encoding emits hex length + CRLF + payload + CRLF + 0\r\n\r\n, including splat
     wire_w = .fixed(&wire_buf);
     bw.init(&wire_w, .chunked, &body_buf);
     try bw.interface.writeAll("hello");
     try bw.interface.flush();
-    try bw.interface.writeAll(" world!");
+    try bw.interface.splatByteAll('!', 3);
     try bw.finish();
-    try std.testing.expectEqualStrings("5\r\nhello\r\n7\r\n world!\r\n0\r\n\r\n", wire_w.buffered());
+    try std.testing.expectEqualStrings("5\r\nhello\r\n3\r\n!!!\r\n0\r\n\r\n", wire_w.buffered());
+    // Post-finish write fails immediately instead of buffering.
+    try std.testing.expectError(error.WriteFailed, bw.interface.writeAll("x"));
+    try std.testing.expectEqual(@as(?BodyWriter.WriteError, error.AlreadyFinished), bw.err);
+
+    // Underlying WriteFailed poisons state so finish() preserves WriteFailed (not ContentLengthMismatch).
+    var tiny_buf: [2]u8 = undefined;
+    var tiny_w: Writer = .fixed(&tiny_buf);
+    bw.init(&tiny_w, .{ .content_length = 5 }, &body_buf);
+    try std.testing.expectError(error.WriteFailed, bw.interface.writeAll("hello"));
+    try std.testing.expectError(error.WriteFailed, bw.finish());
+
+    // Early-rejected writer fails immediately with EarlyResponse.
+    wire_w = .fixed(&wire_buf);
+    bw.initEarlyRejected(&wire_w);
+    try std.testing.expectError(error.WriteFailed, bw.interface.writeAll("x"));
+    try std.testing.expectEqual(@as(?BodyWriter.WriteError, error.EarlyResponse), bw.err);
 }
 
 test "readResponseHead handles 1xx skipping, OWS trimming, multi-value headers, and RFC 9112 §6.3" {
@@ -1134,7 +1244,7 @@ test "readResponseHead handles 1xx skipping, OWS trimming, multi-value headers, 
     var head = try readResponseHead(gpa, &r, .GET, .{});
     defer head.deinit(gpa);
 
-    try std.testing.expectEqual(Version.http1_1, head.version);
+    try std.testing.expectEqual(Version.@"HTTP/1.1", head.version);
     try std.testing.expectEqual(Status.ok, head.status);
     try std.testing.expectEqualStrings("OK", head.reason);
     try std.testing.expectEqual(ResponseFraming{ .fixed = 4 }, head.framing);
@@ -1177,18 +1287,45 @@ test "readResponseHead rejects smuggling vectors, obs-fold, bare CR/LF, and over
         try std.testing.expectError(error.InvalidHeaderLine, readResponseHead(gpa, &r, .GET, .{}));
     }
 
-    // Bare LF rejected
     {
         var r: Reader = .fixed("HTTP/1.1 200 OK\nContent-Length: 0\n\n");
         try std.testing.expectError(error.InvalidHeaderLine, readResponseHead(gpa, &r, .GET, .{}));
     }
-
-    // Header byte limit enforced
+    {
+        var r: Reader = .fixed("HTTP/1.1 200 OK\rX-Bad: 1\r\n\r\n");
+        try std.testing.expectError(error.InvalidHeaderLine, readResponseHead(gpa, &r, .GET, .{}));
+    }
+    {
+        var r: Reader = .fixed("");
+        try std.testing.expectError(error.EndOfStream, readResponseHead(gpa, &r, .GET, .{}));
+    }
+    {
+        var r: Reader = .fixed("HTTP/1.1 200 OK\r\n");
+        try std.testing.expectError(error.UnexpectedEof, readResponseHead(gpa, &r, .GET, .{}));
+    }
+    {
+        var r: Reader = .fixed("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        try std.testing.expectError(error.UnsupportedTransferEncoding, readResponseHead(gpa, &r, .GET, .{}));
+    }
     {
         var r: Reader = .fixed("HTTP/1.1 200 OK\r\nX-Big: 12345678901234567890\r\n\r\n");
         try std.testing.expectError(
             error.HeadersTooLarge,
             readResponseHead(gpa, &r, .GET, .{ .max_header_bytes = 24 }),
+        );
+    }
+    {
+        var r: Reader = .fixed("HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n");
+        try std.testing.expectError(
+            error.TooManyHeaders,
+            readResponseHead(gpa, &r, .GET, .{ .max_headers = 2 }),
+        );
+    }
+    {
+        var r: Reader = .fixed("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\n");
+        try std.testing.expectError(
+            error.TooManyInformationalResponses,
+            readResponseHead(gpa, &r, .GET, .{ .max_informational_responses = 1 }),
         );
     }
 }
@@ -1297,6 +1434,148 @@ test "BodyReader detects truncated fixed/chunked bodies and malformed chunk synt
         defer gpa.free(payload);
         try std.testing.expectEqualStrings("until-eof", payload);
         try std.testing.expect(br.isComplete());
+    }
+
+    // Malformed chunk trailer (missing colon) rejected per RFC 9112 §7.1.2
+    {
+        var r: Reader = .fixed("0\r\nnot-a-valid-trailer\r\n\r\n");
+        var buf: [8]u8 = undefined;
+        var br: BodyReader = undefined;
+        br.init(&r, .chunked, &buf);
+        try std.testing.expectError(error.ReadFailed, br.interface.allocRemaining(gpa, .limited(32)));
+        try std.testing.expectEqual(@as(?BodyReader.BodyReadError, error.MalformedChunk), br.err);
+    }
+
+    // DEL (0x7F) inside chunk-ext rejected
+    {
+        var r: Reader = .fixed("1;ext=\x7F\r\na\r\n0\r\n\r\n");
+        var buf: [8]u8 = undefined;
+        var br: BodyReader = undefined;
+        br.init(&r, .chunked, &buf);
+        try std.testing.expectError(error.ReadFailed, br.interface.allocRemaining(gpa, .limited(32)));
+        try std.testing.expectEqual(@as(?BodyReader.BodyReadError, error.MalformedChunk), br.err);
+    }
+}
+
+test "readResponseHead handles 101, 204, 304, CONNECT, HTTP/1.0 keep-alive, and readContinueOrFinalHead" {
+    const gpa = std.testing.allocator;
+
+    // 101 Switching Protocols passes straight through with keep_alive = false.
+    {
+        var r: Reader = .fixed("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n");
+        var head = try readResponseHead(gpa, &r, .GET, .{});
+        defer head.deinit(gpa);
+        try std.testing.expectEqual(Status.switching_protocols, head.status);
+        try std.testing.expectEqual(ResponseFraming.none, head.framing);
+        try std.testing.expect(!head.keep_alive);
+    }
+
+    // 204 with non-zero Content-Length disables keep-alive; 304 keeps keep-alive per RFC 9110 §15.4.5.
+    {
+        var r204: Reader = .fixed("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n");
+        var h204 = try readResponseHead(gpa, &r204, .GET, .{});
+        defer h204.deinit(gpa);
+        try std.testing.expectEqual(ResponseFraming.none, h204.framing);
+        try std.testing.expect(!h204.keep_alive);
+
+        var r304: Reader = .fixed("HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n");
+        var h304 = try readResponseHead(gpa, &r304, .GET, .{});
+        defer h304.deinit(gpa);
+        try std.testing.expectEqual(ResponseFraming.none, h304.framing);
+        try std.testing.expect(h304.keep_alive);
+    }
+
+    // 2xx CONNECT tunnel has no body and disables keep-alive; HTTP/1.0 negotiates keep-alive.
+    {
+        var rc: Reader = .fixed("HTTP/1.1 200 Connection Established\r\n\r\n");
+        var hc = try readResponseHead(gpa, &rc, .CONNECT, .{});
+        defer hc.deinit(gpa);
+        try std.testing.expectEqual(ResponseFraming.none, hc.framing);
+        try std.testing.expect(!hc.keep_alive);
+
+        var r10: Reader = .fixed("HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n");
+        var h10 = try readResponseHead(gpa, &r10, .GET, .{});
+        defer h10.deinit(gpa);
+        try std.testing.expect(h10.keep_alive);
+    }
+
+    // readContinueOrFinalHead distinguishes 100 Continue from early final 413.
+    {
+        var r_cont: Reader = .fixed("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        try std.testing.expect((try readContinueOrFinalHead(gpa, &r_cont, .POST, .{})) == .@"continue");
+
+        var r_early: Reader = .fixed("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+        var second = try readContinueOrFinalHead(gpa, &r_early, .POST, .{});
+        switch (second) {
+            .final_head => |*h| {
+                defer h.deinit(gpa);
+                try std.testing.expectEqual(Status.payload_too_large, h.status);
+            },
+            .@"continue" => return error.UnexpectedContinue,
+        }
+    }
+}
+
+test "h1 host/target validation, BodyWriter post-finish flush, and exact-cap CRLF boundaries" {
+    const gpa = std.testing.allocator;
+
+    // 1. Strict Host validation and absolute-form / OPTIONS * / CONNECT targets.
+    {
+        var out: [512]u8 = undefined;
+        var w = Writer.fixed(&out);
+        try writeRequestHead(&w, .{
+            .method = .OPTIONS,
+            .origin = .initNet(.http, "example.com", 80),
+            .target = "*",
+        });
+        try std.testing.expect(std.mem.startsWith(u8, w.buffered(), "OPTIONS * HTTP/1.1\r\n"));
+
+        var w2 = Writer.fixed(&out);
+        try std.testing.expectError(error.InvalidHost, writeRequestHead(&w2, .{
+            .method = .GET,
+            .origin = .initNet(.http, "example.com", 80),
+            .target = "/",
+            .headers = &.{.{ .name = "Host", .value = "example.com:0" }},
+        }));
+        try std.testing.expectError(error.InvalidHost, writeRequestHead(&w2, .{
+            .method = .GET,
+            .origin = .initNet(.http, "example.com", 80),
+            .target = "/",
+            .headers = &.{.{ .name = "Host", .value = "bad:port" }},
+        }));
+        try std.testing.expectError(error.InvalidRequestTarget, writeRequestHead(&w2, .{
+            .method = .GET,
+            .origin = .initNet(.http, "example.com", 80),
+            .target = "http://",
+        }));
+        try std.testing.expectError(error.InvalidRequestTarget, writeRequestHead(&w2, .{
+            .method = .GET,
+            .origin = .initNet(.http, "example.com", 80),
+            .target = "*",
+        }));
+    }
+
+    // 2. BodyWriter 0-byte flush after finish() stays cleanly finished (never poisons state).
+    {
+        var sink_buf: [64]u8 = undefined;
+        var sink = Writer.fixed(&sink_buf);
+        var bw_buf: [32]u8 = undefined;
+        var bw: BodyWriter = undefined;
+        bw.init(&sink, .chunked, &bw_buf);
+        try bw.interface.writeAll("hi");
+        try bw.finish();
+        try bw.interface.flush();
+        try bw.finish(); // Still idempotent.
+        try std.testing.expectEqual(@as(?BodyWriter.WriteError, null), bw.err);
+    }
+
+    // 3. Exact-cap CRLF check rejects HeadersTooLarge before blocking on the trailing '\n'.
+    {
+        var r = Reader.fixed("HTTP/1.1 200 OK\r");
+        try std.testing.expectError(
+            error.HeadersTooLarge,
+            readResponseHead(gpa, &r, .GET, .{ .max_header_bytes = "HTTP/1.1 200 OK\r".len }),
+        );
     }
 }
 

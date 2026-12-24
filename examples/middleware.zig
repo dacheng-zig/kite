@@ -64,7 +64,10 @@ fn logStateChange(
     from: kite.CircuitBreakerTransport.State,
     to: kite.CircuitBreakerTransport.State,
 ) void {
-    std.debug.print("[circuit-breaker] {s}:{d} {t} -> {t}\n", .{ origin.host, origin.port, from, to });
+    switch (origin) {
+        .net => |n| std.debug.print("[circuit-breaker] {s}:{d} {t} -> {t}\n", .{ n.host, n.port, from, to }),
+        .unix => |p| std.debug.print("[circuit-breaker] unix://{s} {t} -> {t}\n", .{ p, from, to }),
+    }
 }
 
 pub fn main(init: std.process.Init) !void {

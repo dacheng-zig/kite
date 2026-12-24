@@ -94,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
 
         var res = try client.get(url);
         defer res.deinit();
-        std.debug.print("[http+unix://] {d} {s}\n", .{ res.status.code(), res.body });
+        std.debug.print("[http+unix://] {d} {s}\n", .{ kite.http.statusCode(res.status), res.body });
     }
 
     // Mode 2: Explicit `Pool.Config.unix_socket_path` (like `curl --unix-socket`)
@@ -106,6 +106,6 @@ pub fn main(init: std.process.Init) !void {
 
         var res = try client.get("http://docker.local/v1.43/containers/json");
         defer res.deinit();
-        std.debug.print("[unix_socket_path] {d} {s}\n", .{ res.status.code(), res.body });
+        std.debug.print("[unix_socket_path] {d} {s}\n", .{ kite.http.statusCode(res.status), res.body });
     }
 }

@@ -92,5 +92,5 @@ pub fn main(init: std.process.Init) !void {
     while (try stream.next()) |ev| {
         std.debug.print("[sse] id={s} event={s} data=\"{s}\"\n", .{ ev.id, ev.event, ev.data });
     }
-    std.debug.print("SSE stream terminated cleanly (status={d}).\n", .{stream.status().code()});
+    std.debug.print("SSE stream terminated cleanly (status={d}).\n", .{kite.http.statusCode(stream.status())});
 }

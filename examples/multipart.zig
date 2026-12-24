@@ -19,7 +19,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const url = if (args.len > 1) args[1] else "https://postman-echo.com/post";
 
-    var builder = try kite.multipart.Builder.init(gpa);
+    var builder = try kite.multipart.Builder.init(gpa, rt.io());
     defer builder.deinit();
 
     try builder.addField("project", "kite");
@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
 
     std.debug.print("POST {s}\n", .{res.final_url});
     std.debug.print("Content-Type sent: {s}\n", .{form.content_type});
-    std.debug.print("Status: {d} {s} ({d} bytes)\n", .{ res.status.code(), res.reason, res.body.len });
+    std.debug.print("Status: {d} {s} ({d} bytes)\n", .{ kite.http.statusCode(res.status), res.reason, res.body.len });
 
     const preview_len = @min(res.body.len, 280);
     std.debug.print("--- response preview ---\n{s}\n", .{res.body[0..preview_len]});

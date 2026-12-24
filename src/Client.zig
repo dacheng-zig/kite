@@ -2,7 +2,7 @@
 //!
 //! Orchestrates logical requests across:
 //! - Automatic redirects (301/302/303/307/308, RFC 3986 relative resolution,
-//!   cross-origin stripping of `Authorization`, `Cookie`, `Proxy-Authorization`)
+//!   cross-origin stripping of `Authorization`, `Cookie`, `Proxy-Authorization`, `Host`)
 //! - Transparent content decompression (`gzip`, `deflate`, `zstd`) using
 //!   heap-pinned decompression buffers (keeping zio coroutine stacks small)
 //! - Scoped total / connect / response-header timeouts via `zio.withTimeout`
@@ -13,8 +13,6 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
-const flate = std.compress.flate;
-const zstd = std.compress.zstd;
 
 const kite_build_options = @import("kite_build_options");
 const zio = @import("zio");
@@ -23,11 +21,14 @@ const h1 = @import("h1.zig");
 const Pool = @import("Pool.zig");
 const Transport = @import("Transport.zig");
 const CookieJar = @import("CookieJar.zig");
+const Decompressor = @import("Decompressor.zig");
 
 const Client = @This();
 
-pub const default_max_body_bytes: usize = 16 * 1024 * 1024;
+const default_max_body_bytes_val: usize = 16 * 1024 * 1024;
+pub const default_max_body_bytes: usize = default_max_body_bytes_val;
 const redirect_drain_limit: usize = 4 * 1024;
+const redirect_drain_timeout: zio.Duration = .fromSeconds(1);
 
 pub const MaxBody = union(enum) {
     /// Uses `Client.Config.default_max_body_bytes` (default 16 MiB).
@@ -45,6 +46,9 @@ pub const RedirectDecision = enum {
     stop,
 };
 
+/// Borrowed redirect metadata passed to `CheckRedirect.check`.
+/// `from_url`, `to_url`, and `to_origin` borrow temporary hop buffers and are valid
+/// only for the duration of the callback.
 pub const RedirectInfo = struct {
     status: http.Status,
     from_url: []const u8,
@@ -73,14 +77,19 @@ pub const Config = struct {
     max_redirects: u8 = 10,
     /// Optional redirect policy hook (e.g. block cross-domain or private-host redirects).
     check_redirect: ?CheckRedirect = null,
-    /// Automatically send `Accept-Encoding: gzip, deflate, zstd` (unless caller
-    /// set `Accept-Encoding`) and transparently decompress matching responses.
+    /// Automatically send `Accept-Encoding: gzip, deflate` (plus `zstd` when `enable_zstd = true`)
+    /// unless the caller set `Accept-Encoding` or `Range`, and transparently decompress matching responses.
     auto_decompress: bool = true,
+    /// Opt-in for `zstd` in `Accept-Encoding` and transparent `zstd` decompression.
+    /// Disabled by default because Zig's `std.compress.zstd` requires an 8.125 MiB window per
+    /// active non-empty zstd response.
+    enable_zstd: bool = false,
     /// Default body size cap for `fetch()` (`null` = unlimited).
     default_max_body_bytes: ?usize = default_max_body_bytes,
     /// Default `User-Agent` header sent when caller did not specify one (`null` omits it).
     user_agent: ?[]const u8 = kite_build_options.name ++ "/" ++ kite_build_options.version,
     /// Optional RFC 6265 cookie jar shared across requests and redirect hops.
+    /// Skipped on a request (and same-origin redirects) if the caller supplies an explicit `Cookie` header.
     cookie_jar: ?*CookieJar = null,
     parse_options: h1.ParseOptions = .{},
     pool: Pool.Config = .{},
@@ -104,14 +113,16 @@ pub const RequestOptions = struct {
     read_idle_timeout: ?zio.Timeout = null,
     /// When non-null on a body-bearing request, sends `Expect: 100-continue` and waits
     /// up to this duration for `100 Continue` or an early rejection before sending the body.
-    expect_continue_timeout: ?zio.Timeout = null,
+    expect_continue_timeout: ?zio.Duration = null,
     /// Overrides `Config.max_redirects` for this request.
     max_redirects: ?u8 = null,
     /// Overrides `Config.check_redirect` for this request.
     check_redirect: ?CheckRedirect = null,
-    /// Overrides `Config.auto_decompress` for this request.
+    /// Overrides `Config.auto_decompress` for this request (always suppressed when `Range` is set).
     auto_decompress: ?bool = null,
-    /// Overrides `Config.default_max_body_bytes` for `fetch()`.
+    /// Overrides `Config.enable_zstd` for this request.
+    enable_zstd: ?bool = null,
+    /// Overrides `Config.default_max_body_bytes` for `fetch()` (ignored by streaming `open()`).
     max_body_bytes: MaxBody = .default,
     /// Sends `Connection: close` and disables keep-alive reuse for this request.
     close_connection: bool = false,
@@ -157,163 +168,17 @@ pub const Response = struct {
     }
 };
 
-/// Heap-pinned transparent decompressor wrapping an `Exchange`'s body reader.
-///
-/// Design details:
-/// - Allocated strictly when a response actually carries compressed content so
-///   uncompressed responses pay zero window memory and coroutine stacks stay tiny.
-/// - Exposes a thin `wrapper: Reader` that automatically probes the underlying
-///   HTTP `BodyReader` on decompressor EOF so `gzip + chunked` responses consume
-///   the trailing `0\r\n\r\n` terminator even when callers read manually via
-///   `StreamResponse.reader()` instead of `readAll()`.
-/// - Auto-detects RFC 1950 zlib vs raw deflate streams for `Content-Encoding: deflate`.
-const Decompressor = struct {
-    gpa: Allocator,
-    kind: Kind,
-    underlying: *Reader,
-    window: []u8,
-    impl: Impl,
-    drained_eof: bool = false,
-    wrapper: Reader,
-
-    const Kind = enum {
-        gzip,
-        deflate,
-        zstd,
-    };
-
-    const Impl = union(enum) {
-        deflate_pending,
-        flate: flate.Decompress,
-        zstd: zstd.Decompress,
-        empty_eof,
-    };
-
-    fn parseContentEncoding(headers: *const http.Headers) ?Kind {
-        const raw = headers.get("Content-Encoding") orelse return null;
-        const trimmed = std.mem.trim(u8, raw, " \t");
-        if (std.ascii.eqlIgnoreCase(trimmed, "gzip") or std.ascii.eqlIgnoreCase(trimmed, "x-gzip")) {
-            return .gzip;
-        }
-        if (std.ascii.eqlIgnoreCase(trimmed, "deflate")) return .deflate;
-        if (std.ascii.eqlIgnoreCase(trimmed, "zstd")) return .zstd;
-        return null;
-    }
-
-    fn isZlibHeader(header: *const [2]u8) bool {
-        const cmf = header[0];
-        const flg = header[1];
-        // RFC 1950 §2.2: CM == 8 (deflate), CINFO <= 7, and (CMF * 256 + FLG) % 31 == 0.
-        return (cmf & 0x0F) == 8 and (cmf >> 4) <= 7 and
-            ((@as(u16, cmf) * 256 + @as(u16, flg)) % 31 == 0);
-    }
-
-    fn create(gpa: Allocator, input: *Reader, kind: Kind) Allocator.Error!*Decompressor {
-        const window_len: usize = switch (kind) {
-            .gzip, .deflate => flate.max_window_len,
-            .zstd => zstd.default_window_len + zstd.block_size_max,
-        };
-        const window = try gpa.alloc(u8, window_len);
-        errdefer gpa.free(window);
-
-        const dec = try gpa.create(Decompressor);
-        dec.* = .{
-            .gpa = gpa,
-            .kind = kind,
-            .underlying = input,
-            .window = window,
-            .impl = switch (kind) {
-                .gzip => .{ .flate = .init(input, .gzip, window) },
-                // Lazily detect RFC 1950 zlib vs raw deflate on first body read so
-                // `receiveHead()` never blocks on body bytes or swallows read errors.
-                .deflate => .deflate_pending,
-                .zstd => .{ .zstd = .init(input, window, .{ .verify_checksum = true }) },
-            },
-            .wrapper = .{
-                .vtable = &.{ .stream = streamImpl },
-                .buffer = &.{},
-                .seek = 0,
-                .end = 0,
-            },
-        };
-        return dec;
-    }
-
-    fn drainUnderlyingEof(self: *Decompressor) void {
-        if (!self.drained_eof) {
-            self.drained_eof = true;
-            // Pull the trailing zero-payload chunk terminator (`0\r\n\r\n`) so
-            // keep-alive connections remain reusable for streaming readers too.
-            var probe: [1]u8 = undefined;
-            _ = self.underlying.readSliceShort(&probe) catch {};
-        }
-    }
-
-    fn reader(self: *Decompressor) *Reader {
-        return &self.wrapper;
-    }
-
-    fn streamImpl(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
-        const self: *Decompressor = @alignCast(@fieldParentPtr("wrapper", r));
-
-        if (self.impl == .empty_eof) return error.EndOfStream;
-
-        if (self.impl == .deflate_pending) {
-            const header = self.underlying.peek(2) catch |err| switch (err) {
-                error.EndOfStream => {
-                    if (self.underlying.bufferedLen() == 0) {
-                        self.impl = .empty_eof;
-                        self.drainUnderlyingEof();
-                        return error.EndOfStream;
-                    }
-                    // Single trailing byte: let raw deflate surface the truncation error cleanly.
-                    self.impl = .{ .flate = .init(self.underlying, .raw, self.window) };
-                    return self.impl.flate.reader.stream(w, limit);
-                },
-                error.ReadFailed => return error.ReadFailed,
-            };
-            const container: flate.Container = if (isZlibHeader(header[0..2])) .zlib else .raw;
-            self.impl = .{ .flate = .init(self.underlying, container, self.window) };
-        }
-
-        const inner: *Reader = switch (self.impl) {
-            .flate => |*f| &f.reader,
-            .zstd => |*z| &z.reader,
-            .deflate_pending, .empty_eof => unreachable,
-        };
-
-        return inner.stream(w, limit) catch |err| switch (err) {
-            error.EndOfStream => {
-                self.drainUnderlyingEof();
-                return error.EndOfStream;
-            },
-            else => |e| return e,
-        };
-    }
-
-    fn unwrapError(self: *const Decompressor) ?anyerror {
-        return switch (self.impl) {
-            .flate => |*f| f.err,
-            .zstd => |*z| z.err,
-            .deflate_pending, .empty_eof => null,
-        };
-    }
-
-    fn destroy(self: *Decompressor) void {
-        const gpa = self.gpa;
-        gpa.free(self.window);
-        gpa.destroy(self);
-    }
-};
-
 /// Active streaming response holding a linear `Transport.Exchange` lease.
 ///
 /// Always `defer stream.deinit()`. Dropping before reading the body to EOF
-/// automatically discards the underlying connection instead of returning it dirty.
+/// discards the underlying connection instead of returning it dirty.
 pub const StreamResponse = struct {
     gpa: Allocator,
     exchange: Transport.Exchange,
     head: *const h1.ResponseHead,
+    /// Present when `isDecompressed() == true` (with compressed `Content-Encoding`
+    /// and `Content-Length` stripped, matching `Client.fetch()`).
+    cleaned_headers: ?http.Headers = null,
     final_url: []u8,
     decompressor: ?*Decompressor = null,
 
@@ -325,7 +190,12 @@ pub const StreamResponse = struct {
         return self.head.reason;
     }
 
+    pub fn finalUrl(self: *const StreamResponse) []const u8 {
+        return self.final_url;
+    }
+
     pub fn headers(self: *const StreamResponse) *const http.Headers {
+        if (self.cleaned_headers) |*h| return h;
         return &self.head.headers;
     }
 
@@ -341,6 +211,8 @@ pub const StreamResponse = struct {
 
     pub fn unwrapReadError(self: *const StreamResponse) ?anyerror {
         if (self.decompressor) |dec| {
+            // Skip generic `ReadFailed` from the codec wrapper so we fall back to the
+            // underlying transport's concrete socket/timeout/framing error.
             if (dec.unwrapError()) |de_err| {
                 if (de_err != error.ReadFailed) return de_err;
             }
@@ -350,31 +222,22 @@ pub const StreamResponse = struct {
 
     /// Reads the entire remaining stream into an owned slice, enforcing `max_bytes`.
     pub fn readAll(self: *StreamResponse, gpa: Allocator, max_bytes: ?usize) ![]u8 {
-        var out: Writer.Allocating = .init(gpa);
-        errdefer out.deinit();
-
-        const r = self.reader();
-        var buf: [4096]u8 = undefined;
-
-        while (true) {
-            const n = r.readSliceShort(&buf) catch |err| switch (err) {
-                error.ReadFailed => return self.unwrapReadError() orelse error.ReadFailed,
-            };
-            if (n == 0) break;
-
-            if (max_bytes) |limit| {
-                if (out.written().len + n > limit) return error.BodyTooLarge;
-            }
-            try out.writer.writeAll(buf[0..n]);
-        }
-
-        return out.toOwnedSlice();
+        const limit: std.Io.Limit = if (max_bytes) |n| .limited(n) else .unlimited;
+        return self.reader().allocRemaining(gpa, limit) catch |err| switch (err) {
+            error.StreamTooLong => return error.BodyTooLarge,
+            error.ReadFailed => return self.unwrapReadError() orelse error.ReadFailed,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
     }
 
     pub fn deinit(self: *StreamResponse) void {
         if (self.decompressor) |dec| {
             dec.destroy();
             self.decompressor = null;
+        }
+        if (self.cleaned_headers) |*h| {
+            h.deinit(self.gpa);
+            self.cleaned_headers = null;
         }
         self.exchange.deinit();
         if (self.final_url.len > 0) {
@@ -393,21 +256,27 @@ pub const PendingRequest = struct {
     client: *Client,
     exchange: ?Transport.Exchange,
     current_url: []u8,
+    current_origin: ?http.Origin,
+    /// Borrowed slice into `current_url` (or static `"/"`) for the active hop's request-target.
+    current_target: []const u8,
     method: http.Method,
     headers: http.Headers,
     body: Transport.RequestBody,
     connect_timeout: zio.Timeout,
     response_header_timeout: zio.Timeout,
     read_idle_timeout: zio.Timeout,
-    expect_continue_timeout: ?zio.Timeout,
+    expect_continue_timeout: ?zio.Duration,
     open_deadline: ?zio.Timestamp = null,
     max_redirects: u8,
     check_redirect: ?CheckRedirect = null,
     auto_decompress: bool,
+    enable_zstd: bool,
     caller_set_accept_encoding: bool,
     caller_set_cookie: bool,
     close_connection: bool,
 
+    /// Returns the framed request body writer.
+    /// Precondition: only valid for `.stream_fixed` / `.stream_chunked` requests before `receiveHead()`.
     pub fn writer(self: *PendingRequest) *Writer {
         return self.exchange.?.writer();
     }
@@ -440,14 +309,10 @@ pub const PendingRequest = struct {
             // Persist any Set-Cookie headers into the optional CookieJar before
             // deciding whether to follow a redirect so login-then-redirect works seamlessly.
             if (self.client.config.cookie_jar) |jar| {
-                const cur_uri = try std.Uri.parse(self.current_url);
-                var cur_hbuf: [http.Origin.max_host_len]u8 = undefined;
-                const cur_origin = try http.Origin.fromUri(cur_uri, &cur_hbuf);
-                const cur_target = try extractRequestTarget(self.current_url);
-                try jar.storeFromHeaders(cur_origin, cur_target, &head.headers);
+                try jar.storeFromHeaders(self.current_origin.?, self.current_target, &head.headers);
             }
 
-            if (head.status.isRedirect() and self.max_redirects > 0) {
+            if (http.statusIsRedirect(head.status) and self.max_redirects > 0) {
                 if (head.headers.get("Location")) |location| {
                     if (hops >= self.max_redirects) {
                         self.exchange = ex;
@@ -457,17 +322,50 @@ pub const PendingRequest = struct {
 
                     const follow_next = try self.prepareRedirectHop(head.status, location, hops);
                     if (follow_next) |next| {
-                        // Drain small redirect body so the previous connection can return to pool.
-                        drainSmallBody(&ex);
+                        var next_owned = true;
+                        errdefer if (next_owned) {
+                            self.client.gpa.free(next.url);
+                            var next_o = next.origin;
+                            next_o.deinitOwned(self.client.gpa);
+                        };
+
+                        // Drain only small 3xx stubs (up to redirect_drain_limit, capped at 1s)
+                        // so keep-alive stays reusable without slow 3xx bodies stalling redirects.
+                        const DrainOp = struct {
+                            fn run(exchange: *Transport.Exchange) zio.Cancelable!void {
+                                exchange.drainSmallBody(redirect_drain_limit);
+                                if (exchange.unwrapReadError()) |read_err| {
+                                    if (read_err == error.Canceled) return error.Canceled;
+                                }
+                                try zio.checkCancel();
+                            }
+                        };
+                        const drain_timeout: zio.Timeout = switch (self.response_header_timeout) {
+                            .none => .{ .duration = redirect_drain_timeout },
+                            .duration => |d| .{ .duration = .fromNanoseconds(@min(d.toNanoseconds(), redirect_drain_timeout.toNanoseconds())) },
+                            .deadline => self.response_header_timeout,
+                        };
+                        zio.withTimeout(drain_timeout, DrainOp.run, .{&ex}) catch |err| switch (err) {
+                            error.Timeout => {},
+                            error.Canceled => {
+                                ex.deinit();
+                                self.exchange = null;
+                                return error.Canceled;
+                            },
+                        };
                         ex.deinit();
                         self.exchange = null;
 
                         self.client.gpa.free(self.current_url);
+                        if (self.current_origin) |*old_o| old_o.deinitOwned(self.client.gpa);
                         self.current_url = next.url;
+                        self.current_origin = next.origin;
+                        self.current_target = next.target;
                         self.method = next.method;
                         self.body = next.body;
+                        next_owned = false;
 
-                        self.exchange = try self.openHopExchange(next.origin, next.target);
+                        self.exchange = try self.openHopExchange(self.current_origin.?, self.current_target);
                         continue;
                     }
                     // `check_redirect` returned `.stop`: fall through and return this 3xx response.
@@ -480,10 +378,13 @@ pub const PendingRequest = struct {
 
             const final_url = self.current_url;
             self.current_url = &.{};
+            self.current_target = &.{};
             errdefer self.client.gpa.free(final_url);
 
             var dec: ?*Decompressor = null;
             errdefer if (dec) |d| d.destroy();
+            var cleaned_headers: ?http.Headers = null;
+            errdefer if (cleaned_headers) |*h| h.deinit(self.client.gpa);
 
             const has_body = switch (head.framing) {
                 .none => false,
@@ -492,7 +393,13 @@ pub const PendingRequest = struct {
             };
             if (self.auto_decompress and !self.caller_set_accept_encoding and has_body) {
                 if (Decompressor.parseContentEncoding(&head.headers)) |kind| {
-                    dec = try Decompressor.create(self.client.gpa, ex.reader(), kind);
+                    if (kind != .zstd or self.enable_zstd) {
+                        dec = try Decompressor.create(self.client.gpa, ex.reader(), kind);
+                        var ch = try head.headers.clone(self.client.gpa);
+                        _ = ch.removeAll("Content-Encoding");
+                        _ = ch.removeAll("Content-Length");
+                        cleaned_headers = ch;
+                    }
                 }
             }
 
@@ -500,6 +407,7 @@ pub const PendingRequest = struct {
                 .gpa = self.client.gpa,
                 .exchange = ex,
                 .head = head,
+                .cleaned_headers = cleaned_headers,
                 .final_url = final_url,
                 .decompressor = dec,
             };
@@ -510,6 +418,10 @@ pub const PendingRequest = struct {
         if (self.exchange) |*ex| {
             ex.deinit();
             self.exchange = null;
+        }
+        if (self.current_origin) |*o| {
+            o.deinitOwned(self.client.gpa);
+            self.current_origin = null;
         }
         if (self.current_url.len > 0) {
             self.client.gpa.free(self.current_url);
@@ -530,21 +442,16 @@ pub const PendingRequest = struct {
         const gpa = self.client.gpa;
 
         const prev_uri = try std.Uri.parse(self.current_url);
-        var prev_host_buf: [http.Origin.max_host_len]u8 = undefined;
-        const prev_origin = try http.Origin.fromUri(prev_uri, &prev_host_buf);
+        const prev_origin = self.current_origin.?;
 
-        const next_url = try resolveRedirectUrl(gpa, prev_uri, location);
+        const next_url = try http.resolveRedirectUrl(gpa, prev_uri, location);
         errdefer gpa.free(next_url);
 
         const next_uri = try std.Uri.parse(next_url);
         var next_host_buf: [http.Origin.max_host_len]u8 = undefined;
         const next_origin = try http.Origin.fromUri(next_uri, &next_host_buf);
 
-        // Security invariant (I-UDS-2): never allow a network HTTP/HTTPS response to
-        // redirect into a local Unix domain socket (prevents SSRF -> local daemon escalation).
-        if (prev_origin.scheme != .http_unix and next_origin.scheme == .http_unix) {
-            return error.UnixSocketRedirectBlocked;
-        }
+        try http.validateRedirectOrigin(prev_origin, next_origin);
 
         if (self.check_redirect) |hook| {
             const decision = try hook.check(hook.ctx, .{
@@ -579,29 +486,23 @@ pub const PendingRequest = struct {
         }
 
         if (convert_to_get) {
-            _ = self.headers.removeAll(gpa, "Content-Type");
-            _ = self.headers.removeAll(gpa, "Content-Encoding");
-            _ = self.headers.removeAll(gpa, "Content-Language");
-            _ = self.headers.removeAll(gpa, "Content-Location");
+            _ = self.headers.removeAll("Content-Type");
+            _ = self.headers.removeAll("Content-Encoding");
+            _ = self.headers.removeAll("Content-Language");
+            _ = self.headers.removeAll("Content-Location");
         }
 
-        // Security invariant: strip sensitive credentials on cross-origin redirect.
         if (!prev_origin.eql(next_origin)) {
-            _ = self.headers.removeAll(gpa, "Authorization");
-            _ = self.headers.removeAll(gpa, "Cookie");
-            _ = self.headers.removeAll(gpa, "Proxy-Authorization");
+            http.stripCrossOriginSensitiveHeaders(&self.headers);
             self.caller_set_cookie = false;
         }
 
-        // Remove any explicit Host header so the new Origin's canonical Host is emitted.
-        _ = self.headers.removeAll(gpa, "Host");
-
-        const next_target = try extractRequestTarget(next_url);
+        const next_target = try http.extractRequestTarget(next_url);
 
         // Refresh jar-managed Cookie header for the next hop's exact (origin, path).
         if (self.client.config.cookie_jar) |jar| {
             if (!self.caller_set_cookie) {
-                _ = self.headers.removeAll(gpa, "Cookie");
+                _ = self.headers.removeAll("Cookie");
                 if (try jar.cookieHeaderAlloc(gpa, next_origin, next_target)) |cookie_val| {
                     defer gpa.free(cookie_val);
                     try self.headers.append(gpa, "Cookie", cookie_val);
@@ -609,9 +510,12 @@ pub const PendingRequest = struct {
             }
         }
 
+        var next_origin_owned = try next_origin.dupeOwned(gpa);
+        errdefer next_origin_owned.deinitOwned(gpa);
+
         return .{
             .url = next_url,
-            .origin = next_origin,
+            .origin = next_origin_owned,
             .target = next_target,
             .method = next_method,
             .body = next_body,
@@ -635,78 +539,122 @@ pub const PendingRequest = struct {
     }
 };
 
+/// Transport ownership model for `Client`: either an embedded `Pool` owned and
+/// destroyed by `Client`, or a caller-supplied `Transport` (with an optional
+/// attached `*Pool` for proxy configuration and `ws.connectWithClient`).
+pub const Backend = union(enum) {
+    owned: Pool,
+    custom: struct {
+        transport: Transport,
+        pool: ?*Pool = null,
+    },
+};
+
 gpa: Allocator,
+io: std.Io,
 config: Config,
-pool: Pool,
-custom_transport: ?Transport = null,
+backend: Backend,
 
 /// Initializes a `Client` backed by its own built-in `Pool`.
 /// Safe to return by value (never stores internal self-pointers).
 pub fn init(gpa: Allocator, io: std.Io, config: Config) Client {
     return .{
         .gpa = gpa,
+        .io = io,
         .config = config,
-        .pool = Pool.init(gpa, io, config.pool),
-        .custom_transport = null,
+        .backend = .{ .owned = Pool.init(gpa, io, config.pool) },
     };
 }
 
 /// Initializes a `Client` backed by a caller-supplied `Transport` (e.g. `MockTransport`
-/// for offline tests or a `RetryTransport` decorator).
+/// or a middleware chain).
 pub fn initWithTransport(gpa: Allocator, io: std.Io, tr: Transport, config: Config) Client {
     return .{
         .gpa = gpa,
+        .io = io,
         .config = config,
-        .pool = Pool.init(gpa, io, config.pool),
-        .custom_transport = tr,
+        .backend = .{ .custom = .{ .transport = tr, .pool = null } },
+    };
+}
+
+/// Initializes a `Client` backed by a caller-supplied `Transport` that wraps `pool`
+/// (e.g. `CacheTransport -> RetryTransport -> CircuitBreakerTransport -> Pool`), attaching
+/// `pool` so proxy setters and `ws.openWithClient`/`ws.connectWithClient` act on it.
+pub fn initWithTransportAndPool(gpa: Allocator, io: std.Io, tr: Transport, pool: *Pool, config: Config) Client {
+    return .{
+        .gpa = gpa,
+        .io = io,
+        .config = config,
+        .backend = .{ .custom = .{ .transport = tr, .pool = pool } },
     };
 }
 
 pub fn deinit(self: *Client) void {
-    self.pool.deinit();
+    switch (self.backend) {
+        .owned => |*p| p.deinit(),
+        .custom => {},
+    }
     self.* = undefined;
 }
 
-/// Explicitly populates unset proxy settings on `self.pool` from standard environment
+/// Returns the active `Pool` if this `Client` owns one or was constructed with
+/// `initWithTransportAndPool`, or `null` for standalone custom transports.
+pub fn activePool(self: *Client) ?*Pool {
+    return switch (self.backend) {
+        .owned => |*p| p,
+        .custom => |c| c.pool,
+    };
+}
+
+/// Explicitly populates unset proxy settings on the active `Pool` from standard environment
 /// variables (`http_proxy`/`HTTP_PROXY`, `https_proxy`/`HTTPS_PROXY`,
 /// `all_proxy`/`ALL_PROXY`, `no_proxy`/`NO_PROXY`).
 ///
-/// Matches Zig 0.17 `std.http.Client.initDefaultProxies` semantics without requiring a
-/// separate caller-managed arena (allocations are freed automatically by `Client.deinit()`).
-/// Asserts that no requests are currently in flight.
+/// Fails with `error.NoPoolAttached` when no `Pool` is attached, or `error.PoolBusy` if
+/// exchanges are active; closes idle pooled connections on success.
 pub fn initDefaultProxies(self: *Client, env_map: *const std.process.Environ.Map) !void {
-    return self.pool.initDefaultProxies(env_map);
+    const p = self.activePool() orelse return error.NoPoolAttached;
+    return p.initDefaultProxies(env_map);
 }
 
 /// Parses a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`, or bare `host:port`)
-/// and installs it as the fallback proxy for both `http://` and `https://` requests.
-/// Allocations are freed automatically by `Client.deinit()`.
+/// and installs it as the fallback proxy on the active `Pool` (closes idle connections; fails
+/// with `error.PoolBusy` if exchanges are active).
 pub fn setProxy(self: *Client, raw_url: []const u8) !void {
-    return self.pool.setProxy(raw_url);
+    const p = self.activePool() orelse return error.NoPoolAttached;
+    return p.setProxy(raw_url);
 }
 
-/// Parses a proxy URL and installs it specifically for `http://` (and `ws://`) requests.
+/// Installs a proxy specifically for `http://` (and `ws://`) requests on the active `Pool`.
 pub fn setHttpProxy(self: *Client, raw_url: []const u8) !void {
-    return self.pool.setHttpProxy(raw_url);
+    const p = self.activePool() orelse return error.NoPoolAttached;
+    return p.setHttpProxy(raw_url);
 }
 
-/// Parses a proxy URL and installs it specifically for `https://` (and `wss://`) requests.
+/// Installs a proxy specifically for `https://` (and `wss://`) requests on the active `Pool`.
 pub fn setHttpsProxy(self: *Client, raw_url: []const u8) !void {
-    return self.pool.setHttpsProxy(raw_url);
+    const p = self.activePool() orelse return error.NoPoolAttached;
+    return p.setHttpsProxy(raw_url);
 }
 
-/// Parses a comma-separated `NO_PROXY` rule list (e.g. `"localhost, 127.0.0.0/8, .internal.corp"`)
-/// and installs it on `self.pool`.
-pub fn setNoProxy(self: *Client, raw_list: []const u8) Allocator.Error!void {
-    return self.pool.setNoProxy(raw_list);
+/// Installs a comma-separated `NO_PROXY` rule list on the active `Pool`.
+pub fn setNoProxy(self: *Client, raw_list: []const u8) !void {
+    const p = self.activePool() orelse return error.NoPoolAttached;
+    return p.setNoProxy(raw_list);
 }
 
 pub fn activeTransport(self: *Client) Transport {
-    if (self.custom_transport) |tr| return tr;
-    return self.pool.transport();
+    return switch (self.backend) {
+        .owned => |*p| p.transport(),
+        .custom => |c| c.transport,
+    };
 }
 
 /// Opens a streaming HTTP request. Caller must `defer req.deinit()`.
+/// Precondition: borrowed slices in `opts.body.bytes` and custom `opts.method` must
+/// remain alive until `receiveHead()` finishes (needed if a 307/308 redirect replays them).
+/// Unlike `fetch()`, `Config.default_timeout` is not applied automatically; pass `opts.timeout`
+/// or `opts.read_idle_timeout` to bound streaming operations.
 pub fn open(self: *Client, opts: RequestOptions) !PendingRequest {
     const deadline: ?zio.Timestamp = if (opts.timeout) |t| switch (t) {
         .none => null,
@@ -725,25 +673,32 @@ fn openInner(self: *Client, opts: RequestOptions, open_deadline: ?zio.Timestamp)
     var host_buf: [http.Origin.max_host_len]u8 = undefined;
     const origin = try http.Origin.fromUri(uri, &host_buf);
 
-    const url_copy = try normalizeUrl(self.gpa, opts.url);
+    const url_copy = try http.formatNormalizedUri(self.gpa, uri);
     errdefer self.gpa.free(url_copy);
 
     const auto_decompress = opts.auto_decompress orelse self.config.auto_decompress;
+    const enable_zstd = opts.enable_zstd orelse self.config.enable_zstd;
     var headers: http.Headers = .empty;
     errdefer headers.deinit(self.gpa);
 
     var caller_set_accept_encoding = false;
+    var caller_set_range = false;
     var caller_set_user_agent = false;
     var caller_set_cookie = false;
     for (opts.headers) |h| {
         if (std.ascii.eqlIgnoreCase(h.name, "Accept-Encoding")) caller_set_accept_encoding = true;
+        if (std.ascii.eqlIgnoreCase(h.name, "Range")) caller_set_range = true;
         if (std.ascii.eqlIgnoreCase(h.name, "User-Agent")) caller_set_user_agent = true;
         if (std.ascii.eqlIgnoreCase(h.name, "Cookie")) caller_set_cookie = true;
         try headers.append(self.gpa, h.name, h.value);
     }
 
-    if (auto_decompress and !caller_set_accept_encoding) {
-        try headers.append(self.gpa, "Accept-Encoding", "gzip, deflate, zstd");
+    // Do not advertise Accept-Encoding on Range requests so servers apply byte offsets
+    // to the uncompressed representation rather than compressed bytes.
+    const effective_auto_decompress = auto_decompress and !caller_set_range;
+    if (effective_auto_decompress and !caller_set_accept_encoding) {
+        const ae = if (enable_zstd) "gzip, deflate, zstd" else "gzip, deflate";
+        try headers.append(self.gpa, "Accept-Encoding", ae);
     }
     if (!caller_set_user_agent) {
         if (self.config.user_agent) |ua| {
@@ -751,11 +706,7 @@ fn openInner(self: *Client, opts: RequestOptions, open_deadline: ?zio.Timestamp)
         }
     }
 
-    const connect_timeout = opts.connect_timeout orelse self.config.connect_timeout;
-    const response_header_timeout = opts.response_header_timeout orelse self.config.response_header_timeout;
-    const read_idle_timeout = opts.read_idle_timeout orelse self.config.read_idle_timeout;
-
-    const target = try extractRequestTarget(url_copy);
+    const target = try http.extractRequestTarget(url_copy);
     if (self.config.cookie_jar) |jar| {
         if (!caller_set_cookie) {
             if (try jar.cookieHeaderAlloc(self.gpa, origin, target)) |cookie_val| {
@@ -764,44 +715,42 @@ fn openInner(self: *Client, opts: RequestOptions, open_deadline: ?zio.Timestamp)
             }
         }
     }
-    const exchange = try self.activeTransport().openExchange(.{
-        .method = opts.method,
-        .origin = origin,
-        .target = target,
-        .headers = headers.items(),
-        .body = opts.body,
-        .parse_options = self.config.parse_options,
-        .connect_timeout = connect_timeout,
-        .response_header_timeout = response_header_timeout,
-        .read_idle_timeout = read_idle_timeout,
-        .expect_continue_timeout = opts.expect_continue_timeout,
-        .close_connection = opts.close_connection,
-    });
 
-    return .{
+    var origin_owned = try origin.dupeOwned(self.gpa);
+    errdefer origin_owned.deinitOwned(self.gpa);
+
+    var req: PendingRequest = .{
         .client = self,
-        .exchange = exchange,
+        .exchange = null,
         .current_url = url_copy,
+        .current_origin = origin_owned,
+        .current_target = target,
         .method = opts.method,
         .headers = headers,
         .body = opts.body,
-        .connect_timeout = connect_timeout,
-        .response_header_timeout = response_header_timeout,
-        .read_idle_timeout = read_idle_timeout,
+        .connect_timeout = opts.connect_timeout orelse self.config.connect_timeout,
+        .response_header_timeout = opts.response_header_timeout orelse self.config.response_header_timeout,
+        .read_idle_timeout = opts.read_idle_timeout orelse self.config.read_idle_timeout,
         .expect_continue_timeout = opts.expect_continue_timeout,
         .open_deadline = open_deadline,
         .max_redirects = opts.max_redirects orelse self.config.max_redirects,
         .check_redirect = opts.check_redirect orelse self.config.check_redirect,
-        .auto_decompress = auto_decompress,
+        .auto_decompress = effective_auto_decompress,
+        .enable_zstd = enable_zstd,
         .caller_set_accept_encoding = caller_set_accept_encoding,
         .caller_set_cookie = caller_set_cookie,
         .close_connection = opts.close_connection,
     };
+    req.exchange = try req.openHopExchange(origin_owned, target);
+    return req;
 }
 
 /// Executes a complete HTTP request (including redirects, decompression, and
 /// total timeout) and returns an owned buffered `Response`.
+/// Rejects streaming body modes (`.stream_fixed` / `.stream_chunked`) with
+/// `error.UnsupportedBodyMode`; use `open()` for streaming uploads.
 pub fn fetch(self: *Client, opts: RequestOptions) !Response {
+    if (!opts.body.isRewindable()) return error.UnsupportedBodyMode;
     const total_timeout = opts.timeout orelse self.config.default_timeout;
     return zio.withTimeout(total_timeout, fetchInner, .{ self, opts });
 }
@@ -822,48 +771,24 @@ fn fetchInner(self: *Client, opts: RequestOptions) !Response {
     const body = try stream.readAll(self.gpa, max_bytes);
     errdefer self.gpa.free(body);
 
+    const status = stream.status();
     const was_decompressed = stream.isDecompressed();
 
-    // Move final_url and parsed ResponseHead directly into Response (zero redundant copies).
     const final_url = stream.final_url;
     stream.final_url = &.{};
     errdefer self.gpa.free(final_url);
 
-    if (stream.exchange.takeHead()) |moved_head| {
-        var hdrs = moved_head.headers;
-        if (was_decompressed) {
-            _ = hdrs.removeAll(self.gpa, "Content-Encoding");
-            _ = hdrs.removeAll(self.gpa, "Content-Length");
-        }
-        return .{
-            .gpa = self.gpa,
-            .status = moved_head.status,
-            .reason = moved_head.reason,
-            .headers = hdrs,
-            .body = body,
-            .final_url = final_url,
-            .decompressed = was_decompressed,
-        };
-    }
+    var headers: http.Headers = if (stream.cleaned_headers) |ch| blk: {
+        stream.cleaned_headers = null;
+        break :blk ch;
+    } else try stream.headers().clone(self.gpa);
+    errdefer headers.deinit(self.gpa);
 
     const reason = try self.gpa.dupe(u8, stream.reason());
-    errdefer self.gpa.free(reason);
-
-    var headers: http.Headers = .empty;
-    errdefer headers.deinit(self.gpa);
-    for (stream.headers().items()) |h| {
-        if (was_decompressed and
-            (std.ascii.eqlIgnoreCase(h.name, "Content-Encoding") or
-                std.ascii.eqlIgnoreCase(h.name, "Content-Length")))
-        {
-            continue;
-        }
-        try headers.append(self.gpa, h.name, h.value);
-    }
 
     return .{
         .gpa = self.gpa,
-        .status = stream.status(),
+        .status = status,
         .reason = reason,
         .headers = headers,
         .body = body,
@@ -888,171 +813,56 @@ pub fn postJson(
     const json_body = try self.gpa.print("{f}", .{std.json.fmt(payload, .{})});
     defer self.gpa.free(json_body);
 
-    var combined: std.ArrayList(http.Header) = .empty;
-    defer combined.deinit(self.gpa);
-    try combined.ensureTotalCapacity(self.gpa, extra_headers.len + 1);
+    const default_ct = [_]http.Header{.{ .name = "Content-Type", .value = "application/json" }};
+    if (extra_headers.len == 0) {
+        return self.fetch(.{
+            .method = .POST,
+            .url = url,
+            .headers = &default_ct,
+            .body = .{ .bytes = json_body },
+        });
+    }
 
-    var has_ct = false;
-    for (extra_headers) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "Content-Type")) has_ct = true;
-        combined.appendAssumeCapacity(h);
-    }
-    if (!has_ct) {
-        combined.appendAssumeCapacity(.{ .name = "Content-Type", .value = "application/json" });
-    }
+    var hdr_stack: [16 * @sizeOf(http.Header)]u8 = undefined;
+    var hdr_bfa: std.heap.BufferFirstAllocator = .init(&hdr_stack, self.gpa);
+    const hdr_alloc = hdr_bfa.allocator();
+    var combined: std.ArrayList(http.Header) = .empty;
+    defer combined.deinit(hdr_alloc);
+
+    const req_headers: []const http.Header = if (http.findHeaderValue(extra_headers, "Content-Type") != null)
+        extra_headers
+    else blk: {
+        try combined.ensureTotalCapacity(hdr_alloc, extra_headers.len + 1);
+        combined.appendSliceAssumeCapacity(extra_headers);
+        combined.appendAssumeCapacity(default_ct[0]);
+        break :blk combined.items;
+    };
 
     return self.fetch(.{
         .method = .POST,
         .url = url,
-        .headers = combined.items,
+        .headers = req_headers,
         .body = .{ .bytes = json_body },
     });
 }
 
 /// Builds an owned `Authorization: Basic ...` header value. Caller frees returned slice.
-pub fn basicAuthValue(gpa: Allocator, username: []const u8, password: []const u8) Allocator.Error![]u8 {
-    const raw = try gpa.print("{s}:{s}", .{ username, password });
-    defer gpa.free(raw);
-
-    const enc_len = std.base64.standard.Encoder.calcSize(raw.len);
-    const out = try gpa.alloc(u8, "Basic ".len + enc_len);
-    @memcpy(out[0.."Basic ".len], "Basic ");
-    _ = std.base64.standard.Encoder.encode(out["Basic ".len..], raw);
-    return out;
-}
+pub const basicAuthValue = http.basicAuthValue;
 
 /// Builds an owned `Authorization: Bearer ...` header value. Caller frees returned slice.
-pub fn bearerAuthValue(gpa: Allocator, token: []const u8) Allocator.Error![]u8 {
-    return gpa.print("Bearer {s}", .{token});
-}
+pub const bearerAuthValue = http.bearerAuthValue;
 
 /// Encodes key/value pairs into an owned `application/x-www-form-urlencoded` string
 /// (usable as either a URL query string or POST form body).
 pub fn encodeForm(gpa: Allocator, fields: []const FormField) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-
-    for (fields, 0..) |field, i| {
-        if (i > 0) try out.append(gpa, '&');
-        try appendPercentEncoded(&out, gpa, field.name);
-        try out.append(gpa, '=');
-        try appendPercentEncoded(&out, gpa, field.value);
-    }
-    return out.toOwnedSlice(gpa);
-}
-
-fn appendPercentEncoded(out: *std.ArrayList(u8), gpa: Allocator, input: []const u8) Allocator.Error!void {
-    const hex = "0123456789ABCDEF";
-    for (input) |c| {
-        const unreserved = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.' or c == '~';
-        if (unreserved) {
-            try out.append(gpa, c);
-        } else {
-            try out.appendSlice(gpa, &.{ '%', hex[c >> 4], hex[c & 0x0F] });
-        }
-    }
-}
-
-fn drainSmallBody(ex: *Transport.Exchange) void {
-    const r = ex.reader();
-    var buf: [512]u8 = undefined;
-    var drained: usize = 0;
-    while (drained < redirect_drain_limit) {
-        const n = r.readSliceShort(&buf) catch return;
-        if (n == 0) return;
-        drained += n;
-    }
-}
-
-/// Copies `url` while stripping any `#fragment` and inserting `/` before `?`
-/// when the path is empty (e.g. `http://example.com?a=1` -> `http://example.com/?a=1`),
-/// ensuring origin-form request-target extraction is always a zero-copy slice.
-fn normalizeUrl(gpa: Allocator, url: []const u8) ![]u8 {
-    const no_frag = if (std.mem.findScalar(u8, url, '#')) |idx| url[0..idx] else url;
-    const scheme_sep = std.mem.find(u8, no_frag, "://") orelse return error.InvalidUri;
-    const after_scheme = no_frag[scheme_sep + 3 ..];
-
-    if (std.mem.findAny(u8, after_scheme, "/?")) |idx| {
-        if (after_scheme[idx] == '?') {
-            const split = scheme_sep + 3 + idx;
-            return gpa.print("{s}/{s}", .{ no_frag[0..split], no_frag[split..] });
-        }
-    }
-    return gpa.dupe(u8, no_frag);
-}
-
-/// Extracts the origin-form request-target (`/path?query`) from a normalized URL.
-fn extractRequestTarget(normalized_url: []const u8) ![]const u8 {
-    const scheme_sep = std.mem.find(u8, normalized_url, "://") orelse return error.InvalidUri;
-    const after_scheme = normalized_url[scheme_sep + 3 ..];
-    if (std.mem.findScalar(u8, after_scheme, '/')) |idx| {
-        return after_scheme[idx..];
-    }
-    return "/";
-}
-
-/// Resolves an absolute or relative `Location` header against `base` per RFC 3986 §5.2.
-/// Tolerates unescaped spaces in real-world `Location` headers by encoding them as `%20`.
-fn resolveRedirectUrl(gpa: Allocator, base: std.Uri, location: []const u8) ![]u8 {
-    const trimmed = std.mem.trim(u8, location, " \t");
-    if (trimmed.len == 0) return error.InvalidRedirectLocation;
-
-    var space_count: usize = 0;
-    for (trimmed) |c| {
-        if (c == ' ') space_count += 1;
-    }
-
-    const sanitized_len = trimmed.len + space_count * 2;
-    const buf_len = sanitized_len + 256 + base.path.percent_encoded.len;
-    const scratch = try gpa.alloc(u8, buf_len);
-    defer gpa.free(scratch);
-
-    if (space_count == 0) {
-        @memcpy(scratch[0..trimmed.len], trimmed);
-    } else {
-        var pos: usize = 0;
-        for (trimmed) |c| {
-            if (c == ' ') {
-                @memcpy(scratch[pos .. pos + 3], "%20");
-                pos += 3;
-            } else {
-                scratch[pos] = c;
-                pos += 1;
-            }
-        }
-    }
-    var aux: []u8 = scratch;
-    const resolved = try base.resolveInPlace(sanitized_len, &aux);
-
-    // Format normalized absolute URL without fragment (and ensure empty path with query gets `/`).
     var out: Writer.Allocating = .init(gpa);
     errdefer out.deinit();
 
-    try out.writer.print("{s}://", .{resolved.scheme});
-    if (resolved.host) |h| {
-        if (std.ascii.eqlIgnoreCase(resolved.scheme, "http+unix")) {
-            try out.writer.writeAll(h.percent_encoded);
-        } else {
-            var hbuf: [http.Origin.max_host_len]u8 = undefined;
-            const host_raw = try h.toRaw(&hbuf);
-            if (std.mem.findScalar(u8, host_raw, ':') != null and host_raw[0] != '[') {
-                try out.writer.print("[{s}]", .{host_raw});
-            } else {
-                try out.writer.writeAll(host_raw);
-            }
-        }
-    }
-    if (resolved.port) |p| {
-        try out.writer.print(":{d}", .{p});
-    }
-    if (resolved.path.isEmpty()) {
-        try out.writer.writeByte('/');
-    } else {
-        try resolved.path.formatEscaped(&out.writer);
-    }
-    if (resolved.query) |q| {
-        try out.writer.writeByte('?');
-        try q.formatEscaped(&out.writer);
+    for (fields, 0..) |field, i| {
+        if (i > 0) out.writer.writeByte('&') catch return error.OutOfMemory;
+        (std.Uri.Component{ .raw = field.name }).formatEscaped(&out.writer) catch return error.OutOfMemory;
+        out.writer.writeByte('=') catch return error.OutOfMemory;
+        (std.Uri.Component{ .raw = field.value }).formatEscaped(&out.writer) catch return error.OutOfMemory;
     }
     return out.toOwnedSlice();
 }
@@ -1063,6 +873,7 @@ fn resolveRedirectUrl(gpa: Allocator, base: std.Uri, location: []const u8) ![]u8
 
 const MockTransport = @import("testing/MockTransport.zig");
 const MockServer = @import("testing/MockServer.zig");
+const flate = std.compress.flate;
 
 test "Client redirect matrix: 302 POST->GET, 307 preserves POST, cross-origin strips Authorization/Cookie" {
     const gpa = std.testing.allocator;
@@ -1126,7 +937,7 @@ test "Client redirect matrix: 302 POST->GET, 307 preserves POST, cross-origin st
 
         // Hop 3: cross-origin redirect => Authorization & Cookie STRIPPED, X-Trace preserved!
         try std.testing.expectEqual(http.Method.GET, reqs[2].method);
-        try std.testing.expectEqualStrings("app.b.com", reqs[2].origin.host);
+        try std.testing.expectEqualStrings("app.b.com", reqs[2].origin.asNet().?.host);
         try std.testing.expect(!reqs[2].headers.has("Authorization"));
         try std.testing.expect(!reqs[2].headers.has("Cookie"));
         try std.testing.expectEqualStrings("trace-1", reqs[2].headers.get("X-Trace").?);
@@ -1206,18 +1017,31 @@ test "Client transparent gzip/deflate decompression respects manual Accept-Encod
     defer gpa.free(gzipped);
     const deflated = try CompressHelper.compress(gpa, plaintext, .zlib);
     defer gpa.free(deflated);
+    const raw_deflated = try CompressHelper.compress(gpa, "raw-deflate-payload", .raw);
+    defer gpa.free(raw_deflated);
 
-    // 1. Auto-decompresses gzip & deflate when caller does not specify Accept-Encoding
+    // 1. Auto-decompresses gzip, zlib deflate, raw deflate, and 0-byte deflate while stripping framing headers
     {
         var mock = MockTransport.init(gpa);
         defer mock.deinit();
         try mock.pushResponse(.{
-            .headers = &.{.{ .name = "Content-Encoding", .value = "gzip" }},
+            .headers = &.{
+                .{ .name = "Content-Encoding", .value = "gzip" },
+                .{ .name = "Content-Type", .value = "text/plain" },
+            },
             .body = gzipped,
         });
         try mock.pushResponse(.{
             .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }},
             .body = deflated,
+        });
+        try mock.pushResponse(.{
+            .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }},
+            .body = raw_deflated,
+        });
+        try mock.pushResponse(.{
+            .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }},
+            .body = "",
         });
 
         var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
@@ -1226,11 +1050,23 @@ test "Client transparent gzip/deflate decompression respects manual Accept-Encod
         var r1 = try client.get("https://example.com/gz");
         defer r1.deinit();
         try std.testing.expectEqualStrings(plaintext, r1.body);
+        try std.testing.expect(r1.decompressed);
+        try std.testing.expect(!r1.headers.has("Content-Encoding"));
+        try std.testing.expect(!r1.headers.has("Content-Length"));
+        try std.testing.expectEqualStrings("text/plain", r1.headers.get("Content-Type").?);
         try std.testing.expect(mock.requests()[0].headers.has("Accept-Encoding"));
 
         var r2 = try client.get("https://example.com/df");
         defer r2.deinit();
         try std.testing.expectEqualStrings(plaintext, r2.body);
+
+        var r3 = try client.get("https://example.com/raw-df");
+        defer r3.deinit();
+        try std.testing.expectEqualStrings("raw-deflate-payload", r3.body);
+
+        var r4 = try client.get("https://example.com/empty-df");
+        defer r4.deinit();
+        try std.testing.expectEqualStrings("", r4.body);
     }
 
     // 2. When caller explicitly sets Accept-Encoding, raw compressed bytes are preserved untouched
@@ -1351,9 +1187,24 @@ test "Client end-to-end over real zio MockServer: JSON POST, gzip+chunked keep-a
     var client = Client.init(gpa, rt.io(), .{});
     defer client.deinit();
 
-    // 1. Compressed + Chunked response still drains `0\r\n\r\n` so the socket stays pooled!
+    // 1. Manual StreamResponse.reader() AND buffered fetch() on gzip+chunked both drain `0\r\n\r\n` so the socket stays pooled!
     const url_gz = try gpa.print("http://127.0.0.1:{d}/gz-chunked", .{srv.port()});
     defer gpa.free(url_gz);
+    {
+        var req = try client.open(.{ .method = .GET, .url = url_gz });
+        defer req.deinit();
+        var stream = try req.receiveHead();
+        defer stream.deinit();
+
+        var out_buf: [64]u8 = undefined;
+        var total: usize = 0;
+        while (true) {
+            const n = try stream.reader().readSliceShort(out_buf[total..]);
+            if (n == 0) break;
+            total += n;
+        }
+        try std.testing.expectEqualStrings("chunked-gzip-ok", out_buf[0..total]);
+    }
     {
         var res = try client.get(url_gz);
         defer res.deinit();
@@ -1376,7 +1227,7 @@ test "Client end-to-end over real zio MockServer: JSON POST, gzip+chunked keep-a
         try std.testing.expect(parsed.value.ok);
         try std.testing.expectEqual(@as(u32, 7), parsed.value.count);
     }
-    // Both requests shared 1 single TCP connection!
+    // All 3 requests shared 1 single TCP connection!
     try std.testing.expectEqual(@as(usize, 1), e2e.accepted.load(.acquire));
 
     // 3. Total request timeout interrupts a stalled server cleanly.
@@ -1407,161 +1258,18 @@ test "Client auth and form encoding helpers" {
     try std.testing.expectEqualStrings("q=hello%20world%26more%3D1&lang=zig", encoded);
 
     // Empty-path URL with query and fragment normalizes to valid origin-form target
-    const norm = try normalizeUrl(gpa, "https://example.com?a=1#section");
+    const norm = try http.normalizeUrl(gpa, "https://example.com?a=1#section");
     defer gpa.free(norm);
     try std.testing.expectEqualStrings("https://example.com/?a=1", norm);
-    try std.testing.expectEqualStrings("/?a=1", try extractRequestTarget(norm));
+    try std.testing.expectEqualStrings("/?a=1", try http.extractRequestTarget(norm));
 }
 
-test "Client auto-detects raw deflate and preserves keep-alive when manually streaming gzip+chunked" {
+test "Client CheckRedirect, Location spaces, and open timeout" {
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{});
     defer rt.deinit();
 
-    // 1. Raw deflate (no zlib header) under Content-Encoding: deflate decodes cleanly
-    {
-        var raw_out: Writer.Allocating = .init(gpa);
-        defer raw_out.deinit();
-        var cbuf: [256]u8 = undefined;
-        var comp = try flate.Compress.Raw.init(&raw_out.writer, &cbuf, .raw);
-        try comp.writer.writeAll("raw-deflate-payload");
-        try comp.finish();
-
-        var mock = MockTransport.init(gpa);
-        defer mock.deinit();
-        try mock.pushResponse(.{
-            .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }},
-            .body = raw_out.written(),
-        });
-
-        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
-        defer client.deinit();
-
-        var res = try client.get("https://example.com/raw-deflate");
-        defer res.deinit();
-        try std.testing.expectEqualStrings("raw-deflate-payload", res.body);
-    }
-
-    // 2. Manual StreamResponse.reader() loop on gzip+chunked MUST still return socket to pool!
-    {
-        const GzChunkServer = struct {
-            accepted: std.atomic.Value(usize) = .init(0),
-
-            fn handle(ctx: ?*anyopaque, stream: zio.net.Stream) void {
-                const self: *@This() = @ptrCast(@alignCast(ctx.?));
-                _ = self.accepted.fetchAdd(1, .acq_rel);
-
-                var rbuf: [512]u8 = undefined;
-                var wbuf: [512]u8 = undefined;
-                var r = stream.reader(&rbuf);
-                var w = stream.writer(&wbuf);
-
-                while (true) {
-                    while (true) {
-                        const line = r.interface.takeDelimiterInclusive('\n') catch return;
-                        if (std.mem.eql(u8, line, "\r\n")) break;
-                    }
-                    var gz_storage: [256]u8 = undefined;
-                    var gz_out: Writer = .fixed(&gz_storage);
-                    var cbuf: [128]u8 = undefined;
-                    var raw = flate.Compress.Raw.init(&gz_out, &cbuf, .gzip) catch return;
-                    raw.writer.writeAll("streamed-gz") catch return;
-                    raw.finish() catch return;
-                    const gz = gz_out.buffered();
-
-                    w.interface.print(
-                        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n{x}\r\n",
-                        .{gz.len},
-                    ) catch return;
-                    w.interface.writeAll(gz) catch return;
-                    w.interface.writeAll("\r\n0\r\n\r\n") catch return;
-                    w.interface.flush() catch return;
-                }
-            }
-        };
-
-        var st: GzChunkServer = .{};
-        var srv: MockServer = undefined;
-        try srv.start(&st, GzChunkServer.handle);
-        defer srv.stop();
-
-        var client = Client.init(gpa, rt.io(), .{});
-        defer client.deinit();
-
-        const url = try gpa.print("http://127.0.0.1:{d}/gz", .{srv.port()});
-        defer gpa.free(url);
-
-        for (0..2) |_| {
-            var req = try client.open(.{ .method = .GET, .url = url });
-            defer req.deinit();
-            var stream = try req.receiveHead();
-            defer stream.deinit();
-
-            var out_buf: [64]u8 = undefined;
-            var total: usize = 0;
-            while (true) {
-                const n = try stream.reader().readSliceShort(out_buf[total..]);
-                if (n == 0) break;
-                total += n;
-            }
-            try std.testing.expectEqualStrings("streamed-gz", out_buf[0..total]);
-        }
-
-        // Both manual streaming reads shared 1 single keep-alive TCP connection!
-        try std.testing.expectEqual(@as(usize, 1), st.accepted.load(.acquire));
-    }
-}
-
-test "Client CheckRedirect, Location spaces, lazy deflate, decompressed header strip, and open timeout" {
-    const gpa = std.testing.allocator;
-    const rt = try zio.Runtime.init(gpa, .{});
-    defer rt.deinit();
-
-    // 1. Decompressed fetch() strips Content-Encoding & Content-Length and sets res.decompressed = true,
-    //    and lazy deflate handles 0-byte compressed chunked body cleanly without blocking receiveHead().
-    {
-        var mock = MockTransport.init(gpa);
-        defer mock.deinit();
-
-        var def_storage: [128]u8 = undefined;
-        var def_out: Writer = .fixed(&def_storage);
-        var cbuf: [128]u8 = undefined;
-        var comp = try flate.Compress.Raw.init(&def_out, &cbuf, .zlib);
-        try comp.writer.writeAll("decoded-ok");
-        try comp.finish();
-
-        try mock.pushResponse(.{
-            .status = .ok,
-            .headers = &.{
-                .{ .name = "Content-Encoding", .value = "deflate" },
-                .{ .name = "Content-Type", .value = "text/plain" },
-            },
-            .body = def_out.buffered(),
-        });
-        // Empty chunked deflate body -> must return "" cleanly instead of failing!
-        try mock.pushResponse(.{
-            .status = .ok,
-            .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }},
-            .body = "",
-        });
-
-        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
-        defer client.deinit();
-
-        var res1 = try client.get("https://example.com/z");
-        defer res1.deinit();
-        try std.testing.expectEqualStrings("decoded-ok", res1.body);
-        try std.testing.expect(res1.decompressed);
-        try std.testing.expect(!res1.headers.has("Content-Encoding"));
-        try std.testing.expect(!res1.headers.has("Content-Length"));
-        try std.testing.expectEqualStrings("text/plain", res1.headers.get("Content-Type").?);
-
-        var res2 = try client.get("https://example.com/empty-deflate");
-        defer res2.deinit();
-        try std.testing.expectEqualStrings("", res2.body);
-    }
-
-    // 2. CheckRedirect hook (.stop returns 302 directly; error aborts) + unescaped spaces in Location
+    // 1. CheckRedirect hook (.stop returns 302 directly; error aborts) + unescaped spaces in Location
     {
         var mock = MockTransport.init(gpa);
         defer mock.deinit();
@@ -1588,7 +1296,7 @@ test "Client CheckRedirect, Location spaces, lazy deflate, decompressed header s
         });
         const StopHook = struct {
             fn check(_: ?*anyopaque, info: RedirectInfo) anyerror!RedirectDecision {
-                if (std.mem.eql(u8, info.to_origin.host, "169.254.169.254")) return .stop;
+                if (std.mem.eql(u8, info.to_origin.hostOrPath(), "169.254.169.254")) return .stop;
                 return .follow;
             }
         };
@@ -1606,7 +1314,7 @@ test "Client CheckRedirect, Location spaces, lazy deflate, decompressed header s
         });
         const BlockHook = struct {
             fn check(_: ?*anyopaque, info: RedirectInfo) anyerror!RedirectDecision {
-                if (std.mem.eql(u8, info.to_origin.host, "127.0.0.1")) return error.RedirectBlocked;
+                if (std.mem.eql(u8, info.to_origin.hostOrPath(), "127.0.0.1")) return error.RedirectBlocked;
                 return .follow;
             }
         };
@@ -1619,16 +1327,13 @@ test "Client CheckRedirect, Location spaces, lazy deflate, decompressed header s
         );
     }
 
-    // 3. open(.{ .timeout = ... }) enforces deadline across open() + receiveHead()
+    // 2. open(.{ .timeout = ... }) enforces deadline across open() + receiveHead()
     {
         const SlowHeadServer = struct {
             fn handle(_: ?*anyopaque, stream: zio.net.Stream) void {
                 var rbuf: [256]u8 = undefined;
                 var r = stream.reader(&rbuf);
-                while (true) {
-                    const line = r.interface.takeDelimiterInclusive('\n') catch return;
-                    if (std.mem.eql(u8, line, "\r\n")) break;
-                }
+                MockServer.drainHeaders(&r.interface) catch return;
                 zio.sleep(.fromMilliseconds(200)) catch return;
             }
         };
@@ -1773,7 +1478,7 @@ test "Unix domain socket: http+unix URL, explicit unix_socket_path, Keep-Alive, 
         try std.testing.expectEqualStrings("docker.local", res.body);
     }
 
-    // 3. Security invariant (I-UDS-2): network HTTP 302 redirecting to `http+unix://` MUST be blocked.
+    // 3. Network HTTP 302 redirecting to `http+unix://` is blocked.
     {
         var mock: MockTransport = .init(gpa);
         defer mock.deinit();
@@ -1809,11 +1514,8 @@ test "Client.initDefaultProxies and set*Proxy route http/https separately and ho
             var sr = stream.reader(&rbuf);
             var sw = stream.writer(&wbuf);
 
-            const req_line = sr.interface.takeDelimiterInclusive('\n') catch return;
-            while (true) {
-                const line = sr.interface.takeDelimiterInclusive('\n') catch return;
-                if (std.mem.eql(u8, line, "\r\n")) break;
-            }
+            var line_buf: [128]u8 = undefined;
+            const req_line = MockServer.readRequestHead(&sr.interface, &line_buf) catch return;
             _ = self.hits.fetchAdd(1, .acq_rel);
 
             if (self.reject_connect_407 and std.mem.startsWith(u8, req_line, "CONNECT ")) {
@@ -1939,6 +1641,409 @@ test "Client.initDefaultProxies and set*Proxy route http/https separately and ho
         try std.testing.expectError(
             error.ProxyAuthRequired,
             client.get("https://secure.example/via-set-https"),
+        );
+    }
+}
+
+test "StreamResponse strips decompressed headers, handles 0-byte chunked gzip, and Client guards NoPoolAttached" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. Standalone initWithTransport has no pool attached -> proxy setters return error.NoPoolAttached
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        try std.testing.expectEqual(@as(?*Pool, null), client.activePool());
+        try std.testing.expectError(error.NoPoolAttached, client.setProxy("http://127.0.0.1:8080"));
+        try std.testing.expectError(error.NoPoolAttached, client.setNoProxy("localhost"));
+    }
+
+    // 2. StreamResponse strips Content-Encoding/Content-Length when decompressed & handles 0-byte chunked gzip
+    const GzServer = struct {
+        fn handle(_: ?*anyopaque, stream: zio.net.Stream) void {
+            var rbuf: [512]u8 = undefined;
+            var wbuf: [512]u8 = undefined;
+            var r = stream.reader(&rbuf);
+            var w = stream.writer(&wbuf);
+
+            while (true) {
+                var line_buf: [128]u8 = undefined;
+                const req_line = MockServer.readRequestHead(&r.interface, &line_buf) catch return;
+
+                if (std.mem.startsWith(u8, req_line, "GET /empty-gz ")) {
+                    w.interface.writeAll(
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Encoding: gzip\r\n" ++
+                            "Transfer-Encoding: chunked\r\n\r\n" ++
+                            "0\r\n\r\n",
+                    ) catch return;
+                    w.interface.flush() catch return;
+                    continue;
+                }
+
+                var gz_storage: [256]u8 = undefined;
+                var gz_out: Writer = .fixed(&gz_storage);
+                var cbuf: [128]u8 = undefined;
+                var raw = flate.Compress.Raw.init(&gz_out, &cbuf, .gzip) catch return;
+                raw.writer.writeAll("streamed-gzip") catch return;
+                raw.finish() catch return;
+                const gz = gz_out.buffered();
+
+                w.interface.print(
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nContent-Type: text/plain\r\n\r\n",
+                    .{gz.len},
+                ) catch return;
+                w.interface.writeAll(gz) catch return;
+                w.interface.flush() catch return;
+            }
+        }
+    };
+
+    var srv: MockServer = undefined;
+    try srv.start(null, GzServer.handle);
+    defer srv.stop();
+
+    var pool = Pool.init(gpa, rt.io(), .{});
+    defer pool.deinit();
+
+    var client = Client.initWithTransportAndPool(gpa, rt.io(), pool.transport(), &pool, .{});
+    defer client.deinit();
+    try std.testing.expectEqual(&pool, client.activePool().?);
+
+    const url_gz = try gpa.print("http://127.0.0.1:{d}/gz", .{srv.port()});
+    defer gpa.free(url_gz);
+    {
+        var req = try client.open(.{ .url = url_gz });
+        defer req.deinit();
+        var stream = try req.receiveHead();
+        defer stream.deinit();
+
+        try std.testing.expect(stream.isDecompressed());
+        try std.testing.expect(!stream.headers().has("Content-Encoding"));
+        try std.testing.expect(!stream.headers().has("Content-Length"));
+        try std.testing.expectEqualStrings("text/plain", stream.headers().get("Content-Type").?);
+
+        const body = try stream.readAll(gpa, 1024);
+        defer gpa.free(body);
+        try std.testing.expectEqualStrings("streamed-gzip", body);
+    }
+
+    const url_empty = try gpa.print("http://127.0.0.1:{d}/empty-gz", .{srv.port()});
+    defer gpa.free(url_empty);
+    {
+        var res = try client.get(url_empty);
+        defer res.deinit();
+        try std.testing.expectEqual(http.Status.ok, res.status);
+        try std.testing.expectEqualStrings("", res.body);
+    }
+}
+
+test "Client decompression policies: Range, multi-encoding, zstd opt-in, and zip-bomb cap" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. Range omits Accept-Encoding; non-Range multi-layer Content-Encoding is NOT decoded or stripped.
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+
+        try mock.pushResponse(.{ .status = .partial_content, .body = "range-bytes" });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Content-Encoding", .value = "gzip" },
+                .{ .name = "Content-Encoding", .value = "br" },
+            },
+            .body = "raw-multi-encoded",
+        });
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        var r_range = try client.fetch(.{
+            .url = "https://cdn.example.com/file.bin",
+            .headers = &.{.{ .name = "Range", .value = "bytes=0-10" }},
+        });
+        defer r_range.deinit();
+        try std.testing.expect(!mock.requests()[0].headers.has("Accept-Encoding"));
+
+        var r_multi = try client.fetch(.{ .url = "https://cdn.example.com/multi" });
+        defer r_multi.deinit();
+        try std.testing.expectEqualStrings("gzip, deflate", mock.requests()[1].headers.get("Accept-Encoding").?);
+        try std.testing.expectEqualStrings("raw-multi-encoded", r_multi.body);
+        try std.testing.expect(!r_multi.decompressed);
+        try std.testing.expect(r_multi.headers.has("Content-Encoding"));
+    }
+
+    // 2. zstd is opt-in: ignored by default (protects against 8.125 MiB window DoS), decoded when enabled.
+    {
+        const zstd_frame = [_]u8{
+            0x28, 0xB5, 0x2F, 0xFD,
+            0x20, 0x0A, 0x51, 0x00,
+            0x00,
+        } ++ "hello zstd".*;
+
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Content-Encoding", .value = "zstd" }},
+            .body = &zstd_frame,
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Content-Encoding", .value = "zstd" }},
+            .body = &zstd_frame,
+        });
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        var r_default = try client.fetch(.{ .url = "https://api.example.com/z1" });
+        defer r_default.deinit();
+        try std.testing.expect(!r_default.decompressed);
+        try std.testing.expectEqualStrings(&zstd_frame, r_default.body);
+
+        var r_optin = try client.fetch(.{ .url = "https://api.example.com/z2", .enable_zstd = true });
+        defer r_optin.deinit();
+        try std.testing.expectEqualStrings("gzip, deflate, zstd", mock.requests()[1].headers.get("Accept-Encoding").?);
+        try std.testing.expect(r_optin.decompressed);
+        try std.testing.expectEqualStrings("hello zstd", r_optin.body);
+    }
+
+    // 3. Zip-bomb cap: small gzip payload expanding past max_body_bytes returns BodyTooLarge.
+    {
+        var gz_out: Writer.Allocating = .init(gpa);
+        defer gz_out.deinit();
+        try gz_out.ensureUnusedCapacity(64);
+        const flate_buf = try gpa.alloc(u8, std.compress.flate.max_window_len);
+        defer gpa.free(flate_buf);
+        const comp = try gpa.create(std.compress.flate.Compress);
+        defer gpa.destroy(comp);
+        comp.* = try std.compress.flate.Compress.init(&gz_out.writer, flate_buf, .gzip, .default);
+        const zeros: [4096]u8 = @splat('A');
+        try comp.writer.writeAll(&zeros);
+        try comp.finish();
+
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Content-Encoding", .value = "gzip" }},
+            .body = gz_out.written(),
+        });
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        try std.testing.expectError(error.BodyTooLarge, client.fetch(.{
+            .url = "https://api.example.com/bomb",
+            .max_body_bytes = .{ .limited = 128 },
+        }));
+    }
+}
+
+test "Client redirect policies: Host/credential strip, 303/308, CannotReplayBody, CookieJar, and PendingRequest" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. Same-origin preserves explicit Host; https->http downgrade and cross-origin strip credentials & Host.
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .status = .found, .headers = &.{.{ .name = "Location", .value = "/next" }} });
+        try mock.pushResponse(.{ .status = .found, .headers = &.{.{ .name = "Location", .value = "http://api.example.com/downgrade" }} });
+        try mock.pushResponse(.{ .status = .ok, .body = "done" });
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        var res = try client.fetch(.{
+            .url = "https://api.example.com/start",
+            .headers = &.{
+                .{ .name = "Host", .value = "virtual.example.com" },
+                .{ .name = "Authorization", .value = "Bearer s" },
+                .{ .name = "Proxy-Authorization", .value = "Basic abc" },
+            },
+        });
+        defer res.deinit();
+
+        try std.testing.expectEqualStrings("virtual.example.com", mock.requests()[1].headers.get("Host").?);
+        try std.testing.expect(!mock.requests()[2].headers.has("Host"));
+        try std.testing.expect(!mock.requests()[2].headers.has("Authorization"));
+        try std.testing.expect(!mock.requests()[2].headers.has("Proxy-Authorization"));
+    }
+
+    // 2. 303 rewrites POST->GET (keeps HEAD as HEAD); 308 preserves POST+body; streaming 308 -> CannotReplayBody.
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+
+        try mock.pushResponse(.{ .status = .see_other, .headers = &.{.{ .name = "Location", .value = "/after-303" }} });
+        try mock.pushResponse(.{ .status = .ok, .body = "ok-303" });
+        try mock.pushResponse(.{ .status = .see_other, .headers = &.{.{ .name = "Location", .value = "/head-303" }} });
+        try mock.pushResponse(.{ .status = .ok });
+        try mock.pushResponse(.{ .status = .permanent_redirect, .headers = &.{.{ .name = "Location", .value = "/after-308" }} });
+        try mock.pushResponse(.{ .status = .ok, .body = "ok-308" });
+        try mock.pushResponse(.{ .status = .permanent_redirect, .headers = &.{.{ .name = "Location", .value = "/cannot-replay" }} });
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        var r1 = try client.fetch(.{
+            .method = .POST,
+            .url = "https://api.example.com/submit",
+            .headers = &.{.{ .name = "Content-Type", .value = "text/plain" }},
+            .body = .{ .bytes = "payload" },
+        });
+        defer r1.deinit();
+        try std.testing.expectEqual(http.Method.GET, mock.requests()[1].method);
+        try std.testing.expectEqualStrings("", mock.requests()[1].body);
+        try std.testing.expect(!mock.requests()[1].headers.has("Content-Type"));
+
+        var r_head = try client.fetch(.{ .method = .HEAD, .url = "https://api.example.com/h" });
+        defer r_head.deinit();
+        try std.testing.expectEqual(http.Method.HEAD, mock.requests()[3].method);
+
+        var r2 = try client.fetch(.{
+            .method = .POST,
+            .url = "https://api.example.com/keep",
+            .body = .{ .bytes = "payload-308" },
+        });
+        defer r2.deinit();
+        try std.testing.expectEqual(http.Method.POST, mock.requests()[5].method);
+        try std.testing.expectEqualStrings("payload-308", mock.requests()[5].body);
+
+        var streaming = try client.open(.{
+            .method = .POST,
+            .url = "https://api.example.com/stream",
+            .body = .stream_chunked,
+        });
+        defer streaming.deinit();
+        try streaming.writer().writeAll("non-rewindable");
+        try std.testing.expectError(error.CannotReplayBody, streaming.receiveHead());
+    }
+
+    // 3. CookieJar carries Set-Cookie across same-origin redirect and isolates cross-origin redirect.
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{
+            .status = .see_other,
+            .headers = &.{
+                .{ .name = "Set-Cookie", .value = "sid=secret42; Path=/; Secure" },
+                .{ .name = "Location", .value = "/dashboard" },
+            },
+        });
+        try mock.pushResponse(.{
+            .status = .found,
+            .headers = &.{.{ .name = "Location", .value = "https://partner.b.com/landing" }},
+        });
+        try mock.pushResponse(.{ .status = .ok, .body = "landed" });
+
+        var jar = CookieJar.init(gpa);
+        defer jar.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{ .cookie_jar = &jar });
+        defer client.deinit();
+
+        var res = try client.fetch(.{ .method = .POST, .url = "https://auth.a.com/login", .body = .{ .bytes = "u=alice" } });
+        defer res.deinit();
+        try std.testing.expect(!mock.requests()[0].headers.has("Cookie"));
+        try std.testing.expectEqualStrings("sid=secret42", mock.requests()[1].headers.get("Cookie").?);
+        try std.testing.expect(!mock.requests()[2].headers.has("Cookie"));
+    }
+
+    // 4. postJson with extra headers + PendingRequest streaming upload + StreamResponse.takeDelimiter.
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .status = .ok, .body = "created" });
+        try mock.pushResponse(.{ .status = .ok, .body = "lineA\nlineB\n" });
+
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        var r_json = try client.postJson("https://api.example.com/items", .{ .id = 7 }, &.{.{ .name = "X-Trace", .value = "t1" }});
+        defer r_json.deinit();
+        try std.testing.expectEqualStrings("t1", mock.requests()[0].headers.get("X-Trace").?);
+        try std.testing.expectEqualStrings("application/json", mock.requests()[0].headers.get("Content-Type").?);
+
+        var pending = try client.open(.{ .method = .PUT, .url = "https://api.example.com/upload", .body = .stream_chunked });
+        defer pending.deinit();
+        try pending.writer().writeAll("streamed-upload");
+        var stream = try pending.receiveHead();
+        defer stream.deinit();
+        try std.testing.expectError(error.AlreadyReceived, pending.receiveHead());
+        try std.testing.expectEqualStrings("https://api.example.com/upload", stream.finalUrl());
+        try std.testing.expectEqualStrings("streamed-upload", mock.requests()[1].body);
+        try std.testing.expectEqualStrings("lineA", (try stream.reader().takeDelimiter('\n')).?);
+        try std.testing.expectEqualStrings("lineB", (try stream.reader().takeDelimiter('\n')).?);
+    }
+}
+
+test "Client.fetch rejects streaming body modes and redirect drain cancel frees next-hop allocations" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. fetch() fails fast on streaming body modes without touching the transport.
+    {
+        var mock = MockTransport.init(gpa);
+        defer mock.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), mock.transport(), .{});
+        defer client.deinit();
+
+        try std.testing.expectError(
+            error.UnsupportedBodyMode,
+            client.fetch(.{ .method = .POST, .url = "http://example.com/u", .body = .stream_chunked }),
+        );
+        try std.testing.expectError(
+            error.UnsupportedBodyMode,
+            client.fetch(.{ .method = .PUT, .url = "http://example.com/u", .body = .{ .stream_fixed = 5 } }),
+        );
+        try std.testing.expectEqual(@as(usize, 0), mock.requests().len);
+    }
+
+    // 2. Timeout/cancel while draining a stalled 3xx redirect body leaks zero memory.
+    {
+        const SlowRedirectServer = struct {
+            fn handle(_: ?*anyopaque, stream: zio.net.Stream) void {
+                var rbuf: [512]u8 = undefined;
+                var wbuf: [512]u8 = undefined;
+                var r = stream.reader(&rbuf);
+                var w = stream.writer(&wbuf);
+                MockServer.drainHeaders(&r.interface) catch return;
+                w.interface.writeAll(
+                    "HTTP/1.1 302 Found\r\n" ++
+                        "Location: /next\r\n" ++
+                        "Content-Length: 100\r\n\r\n" ++
+                        "partial",
+                ) catch return;
+                w.interface.flush() catch return;
+                zio.sleep(.fromSeconds(5)) catch {};
+            }
+        };
+
+        var srv: MockServer = undefined;
+        try srv.start(null, SlowRedirectServer.handle);
+        defer srv.stop();
+
+        var client = Client.init(gpa, rt.io(), .{});
+        defer client.deinit();
+
+        const url = try gpa.print("http://127.0.0.1:{d}/start", .{srv.port()});
+        defer gpa.free(url);
+
+        try std.testing.expectError(
+            error.Timeout,
+            client.fetch(.{ .url = url, .timeout = .fromMilliseconds(30) }),
         );
     }
 }

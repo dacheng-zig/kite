@@ -2,6 +2,45 @@
 
 All notable changes to Kite are documented in this file.
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **TLS Backend (`dacheng-zig/tls v0.1.2`) & Diagnostics (`kite.tls_config`)**:
+  - Replaced `std.crypto.tls` with [`dacheng-zig/tls`](https://github.com/dacheng-zig/tls) (`v0.1.2`), adding TLS 1.2/1.3 mTLS (`CertKeyPair`), ALPN (`alpn_protocols`), `verify_ca` / `self_signed` verification modes, `KeyLog` (`SSLKEYLOGFILE`), `Alert`, and `HandshakeInfo` (`Connection.tlsInfo()`, `ws.Conn.tlsInfo()`).
+  - Transactional TLS record reads enable idle-read recovery on encrypted connections (HTTPS `Expect: 100-continue` timeouts and `wss://` `read_idle_timeout` at frame boundaries) via `Connection.tryResetIdleReadAfterCancel()` and `Connection.tryRecoverTransientReadError()`.
+- **Scheme-Aware Proxy Routing & Explicit Proxy DX (`kite.proxy`)**:
+  - Extracted proxy parsing and tunneling into `kite.proxy` with `ProxyConfig.parse()` / `ProxyConfig.resolve()`, lowercase-first env lookup precedence, and extended `NO_PROXY` matching (IPv4/IPv6 CIDR, `*.` wildcards, canonical IPv6 literals, FQDN trailing dots).
+  - Added separate `http_proxy`, `https_proxy`, fallback `proxy`, and `no_proxy` fields on `Pool.Config` and `ws.ConnectOptions`, plus runtime helpers `initDefaultProxies()`, `setProxy()`, `setHttpProxy()`, `setHttpsProxy()`, and `setNoProxy()` on `Client` and `Pool` (guarded by `Pool.acquireConfigLease()`).
+  - Added `Client.initWithTransportAndPool()` so middleware-wrapped clients retain proxy configuration and `ws.openWithClient()` / `ws.connectWithClient()` inheritance.
+- **Full-Control SSE & WebSocket Open APIs**:
+  - Added `sse.open()` returning `OpenResult` (`.stream` or live `.response: Client.StreamResponse`) and `sse.Stream.takeRejectedResponse()` for inspecting non-SSE/error responses (e.g., `401`/`429` or MCP JSON fallbacks).
+  - Added `ws.open()` and `ws.openWithClient()` returning `OpenResult` (`.conn` or live `RejectedResponse` with `.status()`, `.headers()`, `.reader()`, `.readAll()`), plus `Message.dupe()` → `OwnedMessage`.
+- **Compression, Caching, Cookies & Multipart**:
+  - Added opt-in checksum-verified `zstd` decompression (`Client.Config.enable_zstd` / `RequestOptions.enable_zstd`, default `false`) via the internal `Decompressor` module with lazy window allocation and keep-alive chunk-terminator draining.
+  - Added `CacheTransport.invalidate(origin, target)`, `CacheTransport.Config.cache_cookie_requests` (default `false`), and extracted RFC 9111 rules into the internal `cache_policy` module.
+  - Added `RetryBudget.refundRetry()` / `availableTokens()`, `CookieJar.PublicSuffixHook` for stateful PSL checks, `StreamResponse.finalUrl()`, and `multipart.Boundary` (`generate`, `fromSlice`, `contentTypeHeader`) with build-options-derived boundary prefix.
+- **Testing Helpers & Documentation**:
+  - Exported `kite.testing` (`MockTransport` with `expectDrained()` / `remainingCount()`, `MockServer` with `startTls()` / `TlsStream` / `httpsOrigin()`, and `tls_fixtures`).
+  - Added bilingual documentation ([docs/guide.md](docs/guide.md), [docs/guide.zh_CN.md](docs/guide.zh_CN.md), [docs/architecture.md](docs/architecture.md), [docs/architecture.zh_CN.md](docs/architecture.zh_CN.md), [README.zh_CN.md](README.zh_CN.md)), refreshed [README.md](README.md), and added GitHub Actions CI.
+
+### Changed
+- **Breaking — Standard Library Type Alignment (`kite.http`)**:
+  - Aliased `Status` to `std.http.Status`, `Version` to `std.http.Version`, and `Header` to `std.http.Header`; replaced `Status` methods with top-level helpers (`statusCode`, `statusFromInt`, `statusIsInformational`, `statusIsSuccess`, `statusIsRedirect`, `statusForbidsResponseBody`, `statusReasonPhrase`).
+  - Refactored `Origin` into a tagged union (`.net` / `.unix`) with `NetScheme`, `Origin.initNet()`, and `Origin.initUnix()`.
+- **Breaking — API Refinements**:
+  - Changed `ws.Message` from a struct with `Kind` to a tagged union (`.text`, `.binary`, `.pong`, `.close`), and changed `ws.Conn.close()` to accept `?CloseCode` instead of `?u16`.
+  - Changed `RequestOptions.expect_continue_timeout` from `?zio.Timeout` to `?zio.Duration`.
+  - Refactored `multipart.Builder` and `multipart.StreamWriter` to take explicit `io: std.Io` / `Boundary` (removing allocator ownership and `deinit()` from `StreamWriter`).
+  - Renamed `CaStore.ensureLoaded` / `reloadSystem` to `ensureSystemLoaded` / `loadSystem` and moved TLS types into `kite.tls_config` (re-exported at package root).
+  - Lowered `minimum_zig_version` in `build.zig.zon` from `0.17.1` to `0.17.0` and updated the `zio` dependency URL to the GitHub tag archive tarball.
+
+### Fixed
+- **Cancellation, Pool & Privacy Hardening**:
+  - Preserved `zio` cancellation across `Transport.drainSmallBody()` timeout scopes via `unwrapReadError()`, and enforced cancel-safe `lockUncancelable` cleanup across `Pool`, `CacheTransport`, `CircuitBreakerTransport`, and `RetryBudget`.
+  - Made `CaStore.addCertsFromPem()` / `addCertsFromFile()` atomic on malformed PEM or OOM, and preserved custom CAs added before lazy system-root loading.
+  - Hardened `CacheTransport` to bypass both `Cookie` and `Authorization` requests by default and guarded `304` revalidation against concurrent write races.
+  - Centralized `Transport.isLocalClientError()` so local validation/config errors never trigger retries or trip `CircuitBreakerTransport`.
+
 ## [0.2.0] - 2026-11-23
 
 ### Added

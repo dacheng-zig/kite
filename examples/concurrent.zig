@@ -18,7 +18,7 @@ const Worker = struct {
         defer res.deinit();
         std.debug.print("[task {d}] {d} {s} ({d} bytes)\n", .{
             id,
-            res.status.code(),
+            kite.http.statusCode(res.status),
             res.reason,
             res.body.len,
         });
@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     }
     try group.wait();
 
-    const stats = client.pool.stats();
+    const stats = client.activePool().?.stats();
     std.debug.print("Pool after burst: origins={d}, idle={d}, in_flight={d}\n", .{
         stats.origin_count,
         stats.total_idle,

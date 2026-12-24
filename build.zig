@@ -11,6 +11,12 @@ pub fn build(b: *std.Build) void {
     });
     const zio_mod = zio_dep.module("zio");
 
+    const tls_dep = b.dependency("tls", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const tls_mod = tls_dep.module("tls");
+
     const kite_build_options = b.addOptions();
     kite_build_options.addOption([]const u8, "name", @tagName(zon.name));
     kite_build_options.addOption([]const u8, "version", zon.version);
@@ -21,6 +27,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "zio", .module = zio_mod },
+            .{ .name = "tls", .module = tls_mod },
             .{ .name = "kite_build_options", .module = kite_build_options.createModule() },
         },
     });
@@ -68,4 +75,8 @@ pub fn build(b: *std.Build) void {
         ex_run.addPassthruArgs();
         b.step(ex.name, ex.desc).dependOn(&ex_run.step);
     }
+
+    const check_step = b.step("check", "Check compilation of library, tests, and examples");
+    check_step.dependOn(&lib_tests.step);
+    check_step.dependOn(examples_step);
 }

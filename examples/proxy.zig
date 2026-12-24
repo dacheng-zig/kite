@@ -137,10 +137,9 @@ pub fn main(init: std.process.Init) !void {
         var client = kite.Client.init(gpa, rt.io(), .{
             .pool = .{
                 .proxy = .{
-                    .scheme = .http,
                     .host = "127.0.0.1",
                     .port = http_proxy_srv.socket.address.ip.getPort(),
-                    .authorization = proxy_auth,
+                    .protocol = .{ .http = .{ .authorization = proxy_auth } },
                 },
             },
         });
@@ -148,7 +147,7 @@ pub fn main(init: std.process.Init) !void {
 
         var res = try client.get("http://upstream.example:8080/hello?from=kite");
         defer res.deinit();
-        std.debug.print("HTTP proxy got: {d} body=\"{s}\"\n", .{ res.status.code(), res.body });
+        std.debug.print("HTTP proxy got: {d} body=\"{s}\"\n", .{ kite.http.statusCode(res.status), res.body });
     }
 
     // 2. SOCKS5h proxy (RFC 1929 auth + remote DNS for unresolvable internal hostname)
@@ -156,11 +155,12 @@ pub fn main(init: std.process.Init) !void {
         var client = kite.Client.init(gpa, rt.io(), .{
             .pool = .{
                 .proxy = .{
-                    .scheme = .socks5h,
                     .host = "127.0.0.1",
                     .port = socks5_srv.socket.address.ip.getPort(),
-                    .username = "alice",
-                    .password = "wonderland",
+                    .protocol = .{ .socks5 = .{
+                        .resolve_remote = true,
+                        .auth = .{ .username = "alice", .password = "wonderland" },
+                    } },
                 },
             },
         });
@@ -168,6 +168,6 @@ pub fn main(init: std.process.Init) !void {
 
         var res = try client.get("http://internal-service.corp:9000/status");
         defer res.deinit();
-        std.debug.print("SOCKS5h proxy got: {d} body=\"{s}\"\n", .{ res.status.code(), res.body });
+        std.debug.print("SOCKS5h proxy got: {d} body=\"{s}\"\n", .{ kite.http.statusCode(res.status), res.body });
     }
 }

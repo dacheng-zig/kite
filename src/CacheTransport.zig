@@ -3,19 +3,19 @@
 //! Features:
 //! - Caches safe `GET` / `HEAD` responses governed by `Cache-Control` (`max-age`,
 //!   `no-store`, `no-cache`, `private`, `public`, `only-if-cached`), `Age`, and
-//!   `Expires` / `Date` (HTTP-date via `http.parseHttpDate`).
-//! - Multi-variant `Vary` storage: caches up to `max_variants_per_key` distinct
-//!   `Vary` header combinations per URL concurrently (no cache thrashing across
-//!   languages/encodings), while rejecting `Vary: *`.
+//!   `Expires` / `Date` (policy helpers live in `cache_policy.zig`).
+//! - Multi-variant `Vary` storage: canonicalized (sorted, deduplicated) `Vary`
+//!   headers cache up to `max_variants_per_key` distinct combinations per URL,
+//!   while rejecting `Vary: *`.
 //! - Conditional revalidation (`If-None-Match` via `ETag`, `If-Modified-Since`
-//!   via `Last-Modified`) transparently upgrading `304 Not Modified` into a fresh
-//!   cached response with merged headers (or evicting if `304` adds `no-store`).
+//!   via `Last-Modified`) upgrading `304 Not Modified` into a fresh cached
+//!   response with merged headers (or evicting on `304` `no-store` / `Vary: *`).
 //! - Automatic RFC 9111 §4.4 invalidation on unsafe methods (`POST`/`PUT`/`PATCH`/
 //!   `DELETE`) returning `2xx`/`3xx`, including same-origin `Location` and
 //!   `Content-Location` targets.
-//! - Strict O(1) LRU memory governance (`max_entries`, `max_entry_bytes`,
-//!   `max_total_bytes`), automatic empty-bucket reclamation, and streaming capture
-//!   that commits ONLY after clean EOF (aborted reads never poison the cache).
+//! - O(1) LRU memory governance (`max_entries`, `max_entry_bytes`, `max_total_bytes`),
+//!   empty-bucket reclamation, and streaming capture that commits only after full
+//!   response completion (partial or aborted reads never enter the cache).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,21 +26,29 @@ const zio = @import("zio");
 const http = @import("http.zig");
 const h1 = @import("h1.zig");
 const Transport = @import("Transport.zig");
+const policy = @import("cache_policy.zig");
+
+const CacheControl = policy.CacheControl;
+const VaryPair = policy.VaryPair;
 
 const CacheTransport = @This();
 
 pub const Config = struct {
     /// Maximum number of distinct cached responses retained in memory.
     max_entries: usize = 256,
-    /// Maximum concurrent `Vary` variants retained for any single `(method, origin, target)`.
+    /// Maximum concurrent `Vary` variants retained for any single `(method, origin, target)` (`0` = unlimited).
     max_variants_per_key: usize = 8,
     /// Maximum body size of any single cacheable response.
     max_entry_bytes: usize = 1 * 1024 * 1024,
-    /// Hard ceiling on total cached body + header bytes across all entries.
+    /// Hard ceiling on total cached body + header bytes across all entries (`0` = disable caching).
     max_total_bytes: usize = 32 * 1024 * 1024,
-    /// Allow caching responses to requests carrying `Authorization` when the response
-    /// does not forbid storage (private client cache behavior; default `false` for safety).
+    /// Allow caching requests carrying `Authorization` (default `false`: completely bypasses
+    /// cache lookup & storage so credentials never hit anonymous entries or leak validators).
+    /// Enable only for single-identity private caches.
     cache_authorized_requests: bool = false,
+    /// Allow caching requests carrying `Cookie` headers (default `false`: bypasses lookup & storage).
+    /// Enable only for single-identity private caches.
+    cache_cookie_requests: bool = false,
 };
 
 pub const Stats = struct {
@@ -52,20 +60,20 @@ pub const Stats = struct {
 };
 
 const CacheKey = struct {
-    method: []const u8,
+    method: http.Method,
     origin: http.Origin,
     target: []const u8,
 
     fn hash(self: CacheKey) u64 {
         var h = std.hash.Wyhash.init(self.origin.hash());
-        h.update(self.method);
+        h.update(self.method.name());
         h.update(&.{0});
         h.update(self.target);
         return h.final();
     }
 
     fn eql(a: CacheKey, b: CacheKey) bool {
-        return std.mem.eql(u8, a.method, b.method) and
+        return a.method.eql(b.method) and
             a.origin.eql(b.origin) and
             std.mem.eql(u8, a.target, b.target);
     }
@@ -80,13 +88,9 @@ const KeyContext = struct {
     }
 };
 
-const VaryPair = struct {
-    name: []u8,
-    value: []u8,
-};
-
 const KeyBucket = struct {
-    method: []u8,
+    /// Always canonical `.GET` or `.HEAD` (static string slice, no heap allocation).
+    method: http.Method,
     origin: http.Origin,
     target: []u8,
     variants: std.DoublyLinkedList = .{},
@@ -101,17 +105,18 @@ const KeyBucket = struct {
     }
 
     fn findMatching(self: *KeyBucket, req_headers: []const http.Header) ?*CacheEntry {
-        var cursor = self.variants.first;
+        // Scan from most-recent (`last`) to oldest (`first`) per RFC 9111 §4 so newer
+        // `Vary` entries are never shadowed by older un-varied entries.
+        var cursor = self.variants.last;
         while (cursor) |node| {
             const entry: *CacheEntry = @fieldParentPtr("variant_node", node);
             if (entry.matchesVary(req_headers)) return entry;
-            cursor = node.next;
+            cursor = node.prev;
         }
         return null;
     }
 
     fn destroy(self: *KeyBucket, gpa: Allocator) void {
-        gpa.free(self.method);
         var o = self.origin;
         o.deinitOwned(gpa);
         gpa.free(self.target);
@@ -119,13 +124,74 @@ const KeyBucket = struct {
     }
 };
 
-const CacheEntry = struct {
-    bucket: *KeyBucket,
+const SharedBody = struct {
+    ref_count: std.atomic.Value(usize) = .init(1),
+    bytes: []u8,
 
+    fn create(gpa: Allocator, bytes: []u8) Allocator.Error!*SharedBody {
+        const sb = try gpa.create(SharedBody);
+        sb.* = .{ .bytes = bytes };
+        return sb;
+    }
+
+    fn acquire(self: *SharedBody) *SharedBody {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn release(self: *SharedBody, gpa: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            gpa.free(self.bytes);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const EntryPayload = struct {
+    ref_count: std.atomic.Value(usize) = .init(1),
     status: http.Status,
     reason: []u8,
     headers: http.Headers,
-    body: []u8,
+    body: *SharedBody,
+    body_forbidden: bool,
+
+    fn create(
+        gpa: Allocator,
+        status: http.Status,
+        reason: []u8,
+        headers: http.Headers,
+        body: *SharedBody,
+        body_forbidden: bool,
+    ) Allocator.Error!*EntryPayload {
+        const p = try gpa.create(EntryPayload);
+        p.* = .{
+            .status = status,
+            .reason = reason,
+            .headers = headers,
+            .body = body,
+            .body_forbidden = body_forbidden,
+        };
+        return p;
+    }
+
+    fn acquire(self: *EntryPayload) *EntryPayload {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    fn release(self: *EntryPayload, gpa: Allocator) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            gpa.free(self.reason);
+            self.headers.deinit(gpa);
+            self.body.release(gpa);
+            gpa.destroy(self);
+        }
+    }
+};
+
+const CacheEntry = struct {
+    bucket: *KeyBucket,
+    payload: *EntryPayload,
 
     etag: ?[]u8 = null,
     last_modified: ?[]u8 = null,
@@ -133,6 +199,9 @@ const CacheEntry = struct {
 
     stored_at_ns: u64,
     fresh_until_ns: u64,
+    base_age_s: u64 = 0,
+    /// True when the entry must revalidate with the origin before serving (`no-cache`,
+    /// or `Authorization` + `must-revalidate` under RFC 9111 §3.5).
     must_revalidate: bool = false,
     byte_size: usize,
 
@@ -141,8 +210,7 @@ const CacheEntry = struct {
 
     fn matchesVary(self: *const CacheEntry, req_headers: []const http.Header) bool {
         for (self.vary) |vp| {
-            const actual = firstHeaderSlice(req_headers, vp.name) orelse "";
-            if (!std.mem.eql(u8, actual, vp.value)) return false;
+            if (!policy.matchesCombinedHeaderValue(req_headers, vp.name, vp.value)) return false;
         }
         return true;
     }
@@ -156,78 +224,31 @@ const CacheEntry = struct {
         return true;
     }
 
-    fn isFresh(self: *const CacheEntry, now_ns: u64) bool {
+    fn currentAgeNs(self: *const CacheEntry, now_ns: u64) u64 {
+        const resident_ns = now_ns -| self.stored_at_ns;
+        return (self.base_age_s *| std.time.ns_per_s) +| resident_ns;
+    }
+
+    fn currentAgeSeconds(self: *const CacheEntry, now_ns: u64) u64 {
+        return self.base_age_s +| ((now_ns -| self.stored_at_ns) / std.time.ns_per_s);
+    }
+
+    fn isFresh(self: *const CacheEntry, now_ns: u64, req_max_age_s: ?u64) bool {
         if (self.must_revalidate) return false;
-        return now_ns < self.fresh_until_ns;
+        if (now_ns >= self.fresh_until_ns) return false;
+        if (req_max_age_s) |req_max| {
+            if (req_max == 0) return false;
+            if (self.currentAgeNs(now_ns) >= req_max *| std.time.ns_per_s) return false;
+        }
+        return true;
     }
 
     fn destroy(self: *CacheEntry, gpa: Allocator) void {
-        gpa.free(self.reason);
-        self.headers.deinit(gpa);
-        gpa.free(self.body);
+        self.payload.release(gpa);
         if (self.etag) |e| gpa.free(e);
         if (self.last_modified) |lm| gpa.free(lm);
-        for (self.vary) |vp| {
-            gpa.free(vp.name);
-            gpa.free(vp.value);
-        }
-        if (self.vary.len > 0) gpa.free(self.vary);
+        VaryPair.freeSlice(gpa, self.vary);
         gpa.destroy(self);
-    }
-};
-
-const CacheControl = struct {
-    no_store: bool = false,
-    no_cache: bool = false,
-    must_revalidate: bool = false,
-    public: bool = false,
-    max_age_s: ?u64 = null,
-    only_if_cached: bool = false,
-
-    fn parse(headers: []const http.Header) CacheControl {
-        var cc: CacheControl = .{};
-        for (headers) |h| {
-            if (!std.ascii.eqlIgnoreCase(h.name, "Cache-Control")) continue;
-            cc.parseValue(h.value);
-        }
-        return cc;
-    }
-
-    fn parseHeaders(headers: *const http.Headers) CacheControl {
-        return parse(headers.items());
-    }
-
-    fn parseValue(self: *CacheControl, raw: []const u8) void {
-        var it = std.mem.splitScalar(u8, raw, ',');
-        while (it.next()) |raw_dir| {
-            const dir = std.mem.trim(u8, raw_dir, " \t");
-            if (dir.len == 0) continue;
-
-            if (std.mem.findScalar(u8, dir, '=')) |eq| {
-                const name = std.mem.trim(u8, dir[0..eq], " \t");
-                var val = std.mem.trim(u8, dir[eq + 1 ..], " \t");
-                if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
-                    val = val[1 .. val.len - 1];
-                }
-                if (std.ascii.eqlIgnoreCase(name, "max-age")) {
-                    if (std.fmt.parseInt(u64, val, 10)) |secs| {
-                        self.max_age_s = secs;
-                    } else |_| {}
-                }
-            } else {
-                if (std.ascii.eqlIgnoreCase(dir, "no-store")) {
-                    self.no_store = true;
-                } else if (std.ascii.eqlIgnoreCase(dir, "no-cache")) {
-                    self.no_cache = true;
-                } else if (std.ascii.eqlIgnoreCase(dir, "must-revalidate")) {
-                    self.must_revalidate = true;
-                } else if (std.ascii.eqlIgnoreCase(dir, "public")) {
-                    self.public = true;
-                } else if (std.ascii.eqlIgnoreCase(dir, "only-if-cached")) {
-                    self.only_if_cached = true;
-                }
-            }
-        }
     }
 };
 
@@ -242,6 +263,7 @@ total_bytes: usize = 0,
 hits: u64 = 0,
 revalidated_hits: u64 = 0,
 misses: u64 = 0,
+active_exchanges: std.atomic.Value(usize) = .init(0),
 
 pub fn init(gpa: Allocator, inner: Transport, config: Config) CacheTransport {
     return .{
@@ -251,13 +273,18 @@ pub fn init(gpa: Allocator, inner: Transport, config: Config) CacheTransport {
     };
 }
 
+/// Releases all cached entries. Callers must ensure active exchanges created
+/// through `transport()` have been deinited before calling `deinit()`.
 pub fn deinit(self: *CacheTransport) void {
+    std.debug.assert(self.active_exchanges.load(.acquire) == 0);
     self.mutex.lockUncancelable();
     self.clearLocked();
     self.buckets.deinit(self.gpa);
     self.mutex.unlock();
 }
 
+/// Returns a `Transport` vtable handle bound to `self`'s address; `self` must
+/// remain pinned in memory while the returned handle is in use.
 pub fn transport(self: *CacheTransport) Transport {
     return .{
         .ptr = self,
@@ -285,6 +312,11 @@ pub fn clear(self: *CacheTransport) void {
     self.clearLocked();
 }
 
+/// Explicitly evicts cached `GET` and `HEAD` variants for `(origin, target)`.
+pub fn invalidate(self: *CacheTransport, origin: http.Origin, target: []const u8) void {
+    self.invalidateUrl(origin, normalizeTarget(target));
+}
+
 fn clearLocked(self: *CacheTransport) void {
     while (self.lru.popFirst()) |node| {
         const entry: *CacheEntry = @fieldParentPtr("lru_node", node);
@@ -299,15 +331,27 @@ fn clearLocked(self: *CacheTransport) void {
     self.total_bytes = 0;
 }
 
+fn normalizeTarget(target: []const u8) []const u8 {
+    return if (target.len == 0) "/" else target;
+}
+
 fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Transport.Exchange {
     const self: *CacheTransport = @ptrCast(@alignCast(ptr));
+    const norm_target = normalizeTarget(req.target);
 
-    const is_cacheable_method = req.method.eql(.GET) or req.method.eql(.HEAD);
-    const req_cc = CacheControl.parse(req.headers);
-    const has_auth = firstHeaderSlice(req.headers, "Authorization") != null;
+    const canonical_method: ?http.Method = if (req.method.eql(.GET))
+        .GET
+    else if (req.method.eql(.HEAD))
+        .HEAD
+    else
+        null;
 
-    // Unsafe methods pass straight through and invalidate matching GET/HEAD cache entries on 2xx/3xx.
-    if (!is_cacheable_method) {
+    // Non-GET/HEAD methods: safe methods (OPTIONS/TRACE/QUERY) pass straight through;
+    // unsafe methods (POST/PUT/PATCH/DELETE) invalidate matching GET/HEAD entries on 2xx/3xx.
+    const cache_method = canonical_method orelse {
+        if (req.method.isSafe()) {
+            return self.inner.openExchange(req);
+        }
         const inner_ex = try self.inner.openExchange(req);
         const inv = self.gpa.create(InvalidatingExchange) catch |err| {
             var ex_copy = inner_ex;
@@ -320,7 +364,7 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
             self.gpa.destroy(inv);
             return err;
         };
-        const target_copy = self.gpa.dupe(u8, req.target) catch |err| {
+        const target_copy = self.gpa.dupe(u8, norm_target) catch |err| {
             var ex_copy = inner_ex;
             ex_copy.deinit();
             var o = origin_copy;
@@ -334,21 +378,44 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
             .target = target_copy,
             .inner = inner_ex,
         };
+        _ = self.active_exchanges.fetchAdd(1, .acq_rel);
         return inv.handle();
-    }
+    };
 
-    if (req_cc.no_store) {
+    const req_cc = CacheControl.parse(req.headers);
+    const has_body = switch (req.body) {
+        .none => false,
+        .bytes => |b| b.len > 0,
+        .stream_fixed, .stream_chunked => true,
+    };
+    const has_range = http.findHeaderValue(req.headers, "Range") != null;
+    const has_cookie = http.findHeaderValue(req.headers, "Cookie") != null;
+    const has_auth = http.findHeaderValue(req.headers, "Authorization") != null;
+
+    // Bypass cache lookup & storage for `no-store`, body-bearing GET/HEAD, `Range`,
+    // `Cookie` (unless opted in), and `Authorization` (unless opted in).
+    if (req_cc.no_store or has_body or has_range or
+        (has_cookie and !self.config.cache_cookie_requests) or
+        (has_auth and !self.config.cache_authorized_requests))
+    {
         if (req_cc.only_if_cached) return CachedExchange.createGatewayTimeout(self.gpa);
         return self.inner.openExchange(req);
     }
 
-    // Lookup existing variant under lock.
+    const caller_has_inm = http.findHeaderValue(req.headers, "If-None-Match") != null;
+    const caller_has_ims = http.findHeaderValue(req.headers, "If-Modified-Since") != null;
+    const caller_has_im = http.findHeaderValue(req.headers, "If-Match") != null;
+    const caller_has_ius = http.findHeaderValue(req.headers, "If-Unmodified-Since") != null;
+    const caller_conditional = caller_has_inm or caller_has_ims or caller_has_im or caller_has_ius;
+
     const lookup_key: CacheKey = .{
-        .method = req.method.name(),
+        .method = cache_method,
         .origin = req.origin,
-        .target = req.target,
+        .target = norm_target,
     };
 
+    var hit_payload: ?*EntryPayload = null;
+    var hit_age_s: u64 = 0;
     var reval_etag: ?[]u8 = null;
     defer if (reval_etag) |e| self.gpa.free(e);
     var reval_lm: ?[]u8 = null;
@@ -361,18 +428,19 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
         if (self.buckets.get(lookup_key)) |bucket| {
             if (bucket.findMatching(req.headers)) |entry| {
                 const now_ns = zio.Timestamp.now(.awake).toNanoseconds();
-                const force_reval = req_cc.no_cache or (req_cc.max_age_s != null and req_cc.max_age_s.? == 0);
+                const force_reval = req_cc.no_cache or caller_conditional;
 
-                if (!force_reval and entry.isFresh(now_ns)) {
-                    // Fresh cache hit: promote LRU and synthesize an in-memory Exchange.
+                if (!force_reval and entry.isFresh(now_ns, req_cc.max_age_s)) {
+                    // Fresh cache hit: increment refcount & promote both global and per-bucket LRU.
+                    bucket.variants.remove(&entry.variant_node);
+                    bucket.variants.append(&entry.variant_node);
                     self.lru.remove(&entry.lru_node);
                     self.lru.append(&entry.lru_node);
                     self.hits += 1;
-                    return CachedExchange.createFromEntry(self.gpa, entry);
-                }
-
-                // Stale or `no-cache`: extract validators for conditional revalidation.
-                if (!req_cc.only_if_cached) {
+                    hit_payload = entry.payload.acquire();
+                    hit_age_s = entry.currentAgeSeconds(now_ns);
+                } else if (!req_cc.only_if_cached and !caller_conditional) {
+                    // Stale or `no-cache`: extract validators for conditional revalidation.
                     if (entry.etag) |e| {
                         reval_etag = self.gpa.dupe(u8, e) catch null;
                     }
@@ -382,7 +450,32 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
                 }
             }
         }
-        self.misses += 1;
+        if (hit_payload == null) self.misses += 1;
+    }
+
+    if (hit_payload) |payload| {
+        // Emit accurate RFC 9111 §5.1 `Age` when age > 0 (or differs from stored Age);
+        // keep zero-header-copy fast path when age is 0 and no `Age` header is stored.
+        var headers_override: ?http.Headers = null;
+        if (hit_age_s > 0 or payload.headers.has("Age")) {
+            var cloned = payload.headers.clone(self.gpa) catch |err| {
+                payload.release(self.gpa);
+                return err;
+            };
+            var age_buf: [24]u8 = undefined;
+            const age_str = std.fmt.bufPrint(&age_buf, "{d}", .{hit_age_s}) catch unreachable;
+            cloned.set(self.gpa, "Age", age_str) catch |err| {
+                cloned.deinit(self.gpa);
+                payload.release(self.gpa);
+                return err;
+            };
+            headers_override = cloned;
+        }
+        return CachedExchange.createFromPayload(self.gpa, payload, headers_override) catch |err| {
+            if (headers_override) |*h| h.deinit(self.gpa);
+            payload.release(self.gpa);
+            return err;
+        };
     }
 
     // RFC 9111 §5.2.1.7: `only-if-cached` MUST return 504 Gateway Timeout on miss without network I/O.
@@ -390,16 +483,14 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
         return CachedExchange.createGatewayTimeout(self.gpa);
     }
 
-    // Build forwarded request (adding If-None-Match / If-Modified-Since if we have validators
-    // and the caller did not already provide them).
+    // Build forwarded request (adding If-None-Match / If-Modified-Since when we have validators
+    // and the caller did not already provide conditional headers).
     var fwd_headers: std.ArrayList(http.Header) = .empty;
     defer fwd_headers.deinit(self.gpa);
 
     var fwd_req = req;
-    const caller_has_inm = firstHeaderSlice(req.headers, "If-None-Match") != null;
-    const caller_has_ims = firstHeaderSlice(req.headers, "If-Modified-Since") != null;
-    const add_inm = reval_etag != null and !caller_has_inm;
-    const add_ims = reval_lm != null and !caller_has_ims;
+    const add_inm = reval_etag != null and !caller_conditional;
+    const add_ims = reval_lm != null and !caller_conditional;
 
     if (add_inm or add_ims) {
         try fwd_headers.ensureTotalCapacity(self.gpa, req.headers.len + 2);
@@ -415,8 +506,16 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
 
     const inner_ex = try self.inner.openExchange(fwd_req);
 
-    // Wrap the live exchange to either handle 304 revalidation or capture a cacheable body.
-    const cap = CachingExchange.create(self, req, inner_ex, add_inm or add_ims, has_auth) catch |err| {
+    // Wrap the live exchange to handle 304 revalidation or capture a cacheable body.
+    const cap = CachingExchange.create(
+        self,
+        cache_method,
+        norm_target,
+        req,
+        inner_ex,
+        add_inm or add_ims,
+        has_auth,
+    ) catch |err| {
         var ex_copy = inner_ex;
         ex_copy.deinit();
         return err;
@@ -427,7 +526,7 @@ fn openExchangeImpl(ptr: *anyopaque, req: Transport.ExchangeRequest) anyerror!Tr
 fn invalidateUrl(self: *CacheTransport, origin: http.Origin, target: []const u8) void {
     self.mutex.lockUncancelable();
     defer self.mutex.unlock();
-    const methods = [_][]const u8{ "GET", "HEAD" };
+    const methods = [_]http.Method{ .GET, .HEAD };
     for (methods) |m| {
         const k: CacheKey = .{ .method = m, .origin = origin, .target = target };
         if (self.buckets.fetchRemove(k)) |kv| {
@@ -444,7 +543,7 @@ fn invalidateUrl(self: *CacheTransport, origin: http.Origin, target: []const u8)
     }
 }
 
-fn removeEntryLocked(self: *CacheTransport, entry: *CacheEntry) void {
+fn unlinkAndDestroyEntryLocked(self: *CacheTransport, entry: *CacheEntry, reclaim_empty_bucket: bool) void {
     const bucket = entry.bucket;
     bucket.variants.remove(&entry.variant_node);
     bucket.variant_count -|= 1;
@@ -453,7 +552,7 @@ fn removeEntryLocked(self: *CacheTransport, entry: *CacheEntry) void {
     self.total_bytes -|= entry.byte_size;
     entry.destroy(self.gpa);
 
-    if (bucket.variant_count == 0) {
+    if (reclaim_empty_bucket and bucket.variant_count == 0) {
         _ = self.buckets.remove(bucket.key());
         bucket.destroy(self.gpa);
     }
@@ -461,7 +560,7 @@ fn removeEntryLocked(self: *CacheTransport, entry: *CacheEntry) void {
 
 fn getOrCreateBucketLocked(
     self: *CacheTransport,
-    method: []const u8,
+    method: http.Method,
     origin: http.Origin,
     target: []const u8,
 ) Allocator.Error!*KeyBucket {
@@ -471,8 +570,6 @@ fn getOrCreateBucketLocked(
     const bucket = try self.gpa.create(KeyBucket);
     errdefer self.gpa.destroy(bucket);
 
-    const method_copy = try self.gpa.dupe(u8, method);
-    errdefer self.gpa.free(method_copy);
     const origin_copy = try origin.dupeOwned(self.gpa);
     errdefer {
         var o = origin_copy;
@@ -482,7 +579,7 @@ fn getOrCreateBucketLocked(
     errdefer self.gpa.free(target_copy);
 
     bucket.* = .{
-        .method = method_copy,
+        .method = method,
         .origin = origin_copy,
         .target = target_copy,
     };
@@ -490,81 +587,90 @@ fn getOrCreateBucketLocked(
     return bucket;
 }
 
-fn storeEntry(
+/// Transfers ownership of `reason_owned`, `headers_owned`, and `body_owned` into the cache
+/// (or frees them cleanly if storage is rejected or OOM occurs).
+fn commitOwnedEntry(
     self: *CacheTransport,
-    method: []const u8,
+    method: http.Method,
     origin: http.Origin,
     target: []const u8,
     req_headers: []const http.Header,
     has_auth: bool,
     status: http.Status,
-    reason: []const u8,
-    resp_headers: *const http.Headers,
-    body: []const u8,
-) !void {
+    received_at_ns: u64,
+    reason_owned: []u8,
+    headers_owned: *http.Headers,
+    body_owned: []u8,
+) void {
+    var reason = reason_owned;
+    var hdrs = headers_owned.*;
+    headers_owned.* = .empty;
+    var body = body_owned;
+    var transferred = false;
+    defer if (!transferred) {
+        if (reason.len > 0) self.gpa.free(reason);
+        hdrs.deinit(self.gpa);
+        if (body.len > 0) self.gpa.free(body);
+    };
+
     if (self.config.max_entries == 0 or self.config.max_total_bytes == 0) return;
     if (body.len > self.config.max_entry_bytes or body.len > self.config.max_total_bytes) return;
 
-    const cc = CacheControl.parseHeaders(resp_headers);
-    if (cc.no_store) return;
+    const now_epoch_s: i64 = @intCast(zio.Timestamp.now(.real).toSeconds());
+    const decision = policy.evaluateStoreability(
+        status,
+        &hdrs,
+        has_auth,
+        self.config.cache_authorized_requests,
+        now_epoch_s,
+    ) orelse return;
+    const freshness_ns = decision.freshness_ns;
 
-    // RFC 9111 §3.5: authorized responses are stored only if explicitly allowed or
-    // server opts in with `public` / `must-revalidate`.
-    if (has_auth and !self.config.cache_authorized_requests and !cc.public and !cc.must_revalidate) {
-        return;
-    }
+    const base_age_s = policy.parseAgeSeconds(&hdrs);
 
-    // Reject `Vary: *` per RFC 9111 §4.1.
-    if (resp_headers.get("Vary")) |vary_raw| {
-        if (hasVaryWildcard(vary_raw)) return;
-    }
+    // Strip hop-by-hop headers and `Set-Cookie` BEFORE storing in the cache so
+    // cached hits never replay connection-scoped headers or session cookies.
+    policy.stripUncacheableHeaders(&hdrs);
 
-    const now_ns = zio.Timestamp.now(.awake).toNanoseconds();
-    const freshness_ns = computeFreshnessNs(cc, resp_headers);
-    const has_validator = resp_headers.has("ETag") or resp_headers.has("Last-Modified");
-    // Only store if response is either fresh (> 0s) or carries a validator for 304 revalidation.
-    if (freshness_ns == 0 and !has_validator) return;
+    if (reason.len == 0) reason = self.gpa.dupe(u8, "") catch return;
+    if (body.len == 0) body = self.gpa.dupe(u8, "") catch return;
 
-    const reason_copy = try self.gpa.dupe(u8, reason);
-    errdefer self.gpa.free(reason_copy);
-    var hdrs_copy = try cloneHttpHeaders(self.gpa, resp_headers);
-    errdefer hdrs_copy.deinit(self.gpa);
-    const body_copy = try self.gpa.dupe(u8, body);
-    errdefer self.gpa.free(body_copy);
+    const etag_owned: ?[]u8 = if (hdrs.get("ETag")) |e| (self.gpa.dupe(u8, e) catch return) else null;
+    defer if (!transferred) if (etag_owned) |e| self.gpa.free(e);
 
-    const etag_copy: ?[]u8 = if (resp_headers.get("ETag")) |e| try self.gpa.dupe(u8, e) else null;
-    errdefer if (etag_copy) |e| self.gpa.free(e);
-    const lm_copy: ?[]u8 = if (resp_headers.get("Last-Modified")) |lm| try self.gpa.dupe(u8, lm) else null;
-    errdefer if (lm_copy) |lm| self.gpa.free(lm);
+    const lm_owned: ?[]u8 = if (hdrs.get("Last-Modified")) |lm| (self.gpa.dupe(u8, lm) catch return) else null;
+    defer if (!transferred) if (lm_owned) |lm| self.gpa.free(lm);
 
-    const vary_pairs = try captureVaryPairs(self.gpa, resp_headers, req_headers);
-    errdefer {
-        for (vary_pairs) |vp| {
-            self.gpa.free(vp.name);
-            self.gpa.free(vp.value);
-        }
-        if (vary_pairs.len > 0) self.gpa.free(vary_pairs);
-    }
+    const vary_pairs = policy.captureVaryPairs(self.gpa, &hdrs, req_headers) catch return;
+    defer if (!transferred) VaryPair.freeSlice(self.gpa, vary_pairs);
 
-    const byte_size = body_copy.len + reason_copy.len + target.len + origin.host.len + 128;
+    const body_forbidden = method.forbidsResponseBody() or http.statusForbidsResponseBody(status);
+    const shared_body = SharedBody.create(self.gpa, body) catch return;
+    body = &.{};
+    var payload_transferred = false;
+    defer if (!payload_transferred) shared_body.release(self.gpa);
+
+    const payload = EntryPayload.create(self.gpa, status, reason, hdrs, shared_body, body_forbidden) catch return;
+    reason = &.{};
+    hdrs = .empty;
+    payload_transferred = true;
+    defer if (!transferred) payload.release(self.gpa);
+
+    const byte_size = computeEntryByteSize(payload, target.len, origin, etag_owned, lm_owned, vary_pairs);
+    if (byte_size > self.config.max_total_bytes) return;
 
     self.mutex.lockUncancelable();
     defer self.mutex.unlock();
 
     const bucket = self.getOrCreateBucketLocked(method, origin, target) catch return;
 
-    // Replace existing variant with the exact same Vary signature if present.
+    // Replace existing variant with the exact same canonical Vary signature if present.
     var cursor = bucket.variants.first;
     while (cursor) |node| {
         const existing: *CacheEntry = @fieldParentPtr("variant_node", node);
         const next_node = node.next;
         if (existing.sameVarySignature(vary_pairs)) {
-            bucket.variants.remove(&existing.variant_node);
-            bucket.variant_count -|= 1;
-            self.lru.remove(&existing.lru_node);
-            self.entry_count -|= 1;
-            self.total_bytes -|= existing.byte_size;
-            existing.destroy(self.gpa);
+            self.unlinkAndDestroyEntryLocked(existing, false);
             break;
         }
         cursor = next_node;
@@ -575,14 +681,8 @@ fn storeEntry(
         bucket.variant_count >= self.config.max_variants_per_key and
         bucket.variants.first != null)
     {
-        const old_node = bucket.variants.first.?;
-        const victim: *CacheEntry = @fieldParentPtr("variant_node", old_node);
-        bucket.variants.remove(&victim.variant_node);
-        bucket.variant_count -|= 1;
-        self.lru.remove(&victim.lru_node);
-        self.entry_count -|= 1;
-        self.total_bytes -|= victim.byte_size;
-        victim.destroy(self.gpa);
+        const victim: *CacheEntry = @fieldParentPtr("variant_node", bucket.variants.first.?);
+        self.unlinkAndDestroyEntryLocked(victim, false);
     }
 
     // Evict global LRU entries until both entry-count and byte-budget invariants hold.
@@ -590,19 +690,8 @@ fn storeEntry(
         self.total_bytes + byte_size > self.config.max_total_bytes) and
         self.lru.first != null)
     {
-        const victim_node = self.lru.first.?;
-        const victim: *CacheEntry = @fieldParentPtr("lru_node", victim_node);
-        // Avoid freeing `bucket` while we're about to insert into it.
-        if (victim.bucket == bucket) {
-            bucket.variants.remove(&victim.variant_node);
-            bucket.variant_count -|= 1;
-            self.lru.remove(&victim.lru_node);
-            self.entry_count -|= 1;
-            self.total_bytes -|= victim.byte_size;
-            victim.destroy(self.gpa);
-        } else {
-            self.removeEntryLocked(victim);
-        }
+        const victim: *CacheEntry = @fieldParentPtr("lru_node", self.lru.first.?);
+        self.unlinkAndDestroyEntryLocked(victim, victim.bucket != bucket);
     }
 
     if (self.total_bytes + byte_size > self.config.max_total_bytes) {
@@ -610,35 +699,29 @@ fn storeEntry(
             _ = self.buckets.remove(bucket.key());
             bucket.destroy(self.gpa);
         }
-        // Clean up owned allocations on bailout (errdefer doesn't run on normal return).
-        self.gpa.free(reason_copy);
-        hdrs_copy.deinit(self.gpa);
-        self.gpa.free(body_copy);
-        if (etag_copy) |e| self.gpa.free(e);
-        if (lm_copy) |lm| self.gpa.free(lm);
-        for (vary_pairs) |vp| {
-            self.gpa.free(vp.name);
-            self.gpa.free(vp.value);
-        }
-        if (vary_pairs.len > 0) self.gpa.free(vary_pairs);
         return;
     }
 
-    const entry = try self.gpa.create(CacheEntry);
+    const entry = self.gpa.create(CacheEntry) catch {
+        if (bucket.variant_count == 0) {
+            _ = self.buckets.remove(bucket.key());
+            bucket.destroy(self.gpa);
+        }
+        return;
+    };
     entry.* = .{
         .bucket = bucket,
-        .status = status,
-        .reason = reason_copy,
-        .headers = hdrs_copy,
-        .body = body_copy,
-        .etag = etag_copy,
-        .last_modified = lm_copy,
+        .payload = payload,
+        .etag = etag_owned,
+        .last_modified = lm_owned,
         .vary = vary_pairs,
-        .stored_at_ns = now_ns,
-        .fresh_until_ns = now_ns +| freshness_ns,
-        .must_revalidate = cc.no_cache,
+        .stored_at_ns = received_at_ns,
+        .fresh_until_ns = received_at_ns +| freshness_ns,
+        .base_age_s = base_age_s,
+        .must_revalidate = decision.force_revalidate,
         .byte_size = byte_size,
     };
+    transferred = true;
 
     bucket.variants.append(&entry.variant_node);
     bucket.variant_count += 1;
@@ -647,102 +730,224 @@ fn storeEntry(
     self.total_bytes += entry.byte_size;
 }
 
-/// Applies a `304 Not Modified` response onto an existing cached entry: merges updated
-/// headers, refreshes freshness lifetime (or evicts if `304` adds `no-store`), and
-/// returns a synthesized `CachedExchange`.
+/// Applies a `304 Not Modified` response onto an existing cached entry: merges headers
+/// outside the global mutex into a new immutable `EntryPayload`, refreshes freshness
+/// lifetime (or evicts on `no-store` / `Vary: *`), and returns a synthesized `CachedExchange`.
 fn revalidateEntryWith304(
     self: *CacheTransport,
     lookup_key: CacheKey,
     req_headers: []const http.Header,
     not_modified_head: *const h1.ResponseHead,
+    has_auth: bool,
 ) !?Transport.Exchange {
-    self.mutex.lockUncancelable();
-    defer self.mutex.unlock();
+    // 1. Acquire a refcounted snapshot of the cached payload under lock, then unlock
+    // before doing header cloning/merging and metadata allocations.
+    const old_payload: *EntryPayload = blk: {
+        self.mutex.lockUncancelable();
+        defer self.mutex.unlock();
+        const bucket = self.buckets.get(lookup_key) orelse return null;
+        const entry = bucket.findMatching(req_headers) orelse return null;
+        break :blk entry.payload.acquire();
+    };
+    defer old_payload.release(self.gpa);
 
-    const bucket = self.buckets.get(lookup_key) orelse return null;
-    const entry = bucket.findMatching(req_headers) orelse return null;
+    var merged = try policy.merge304Headers(self.gpa, &old_payload.headers, &not_modified_head.headers);
+    var merged_stored_owned = true;
+    errdefer if (merged_stored_owned) merged.stored.deinit(self.gpa);
+    var response_only_headers = merged.response_only;
+    errdefer if (response_only_headers) |*h| h.deinit(self.gpa);
 
-    // Merge updated response headers from 304 onto cached entry headers (RFC 9111 §3.2):
-    // preserve multi-value headers like `Set-Cookie`, replace single-value metadata headers.
-    for (not_modified_head.headers.items()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "Set-Cookie")) {
-            try entry.headers.append(self.gpa, h.name, h.value);
+    const new_etag: ?[]u8 = if (not_modified_head.headers.get("ETag")) |e|
+        try self.gpa.dupe(u8, e)
+    else
+        null;
+    var new_etag_owned = true;
+    errdefer if (new_etag_owned) if (new_etag) |e| self.gpa.free(e);
+
+    const new_lm: ?[]u8 = if (not_modified_head.headers.get("Last-Modified")) |lm|
+        try self.gpa.dupe(u8, lm)
+    else
+        null;
+    var new_lm_owned = true;
+    errdefer if (new_lm_owned) if (new_lm) |lm| self.gpa.free(lm);
+
+    const vary_changed = not_modified_head.headers.has("Vary");
+    const wildcard_vary = policy.hasWildcardVary(&merged.stored);
+    const new_vary: ?[]VaryPair = if (vary_changed and !wildcard_vary)
+        try policy.captureVaryPairs(self.gpa, &merged.stored, req_headers)
+    else
+        null;
+    var new_vary_owned = true;
+    errdefer if (new_vary_owned) if (new_vary) |vp| VaryPair.freeSlice(self.gpa, vp);
+
+    const new_reason = try self.gpa.dupe(u8, old_payload.reason);
+    var reason_owned = true;
+    errdefer if (reason_owned) self.gpa.free(new_reason);
+
+    const shared_body = old_payload.body.acquire();
+    var body_owned = true;
+    errdefer if (body_owned) shared_body.release(self.gpa);
+
+    const new_payload = try EntryPayload.create(
+        self.gpa,
+        old_payload.status,
+        new_reason,
+        merged.stored,
+        shared_body,
+        old_payload.body_forbidden,
+    );
+    merged_stored_owned = false;
+    reason_owned = false;
+    body_owned = false;
+
+    // 2. Re-acquire lock solely to commit pointers/accounting (zero fallible ops under lock).
+    var resp_payload: *EntryPayload = undefined;
+    {
+        self.mutex.lockUncancelable();
+        defer self.mutex.unlock();
+
+        self.revalidated_hits += 1;
+        // Reclassify the tentative miss recorded in `openExchangeImpl` as a revalidated hit.
+        self.misses -|= 1;
+
+        if (self.buckets.get(lookup_key)) |bucket| {
+            // Verify `entry.payload == old_payload` so a concurrent fresh 200 OK is never
+            // overwritten with stale body/headers merged outside the lock.
+            if (bucket.findMatching(req_headers)) |entry| {
+                if (entry.payload != old_payload) {
+                    resp_payload = new_payload;
+                } else {
+                    if (new_etag) |dup| {
+                        if (entry.etag) |old| self.gpa.free(old);
+                        entry.etag = dup;
+                        new_etag_owned = false;
+                    }
+                    if (new_lm) |dup| {
+                        if (entry.last_modified) |old| self.gpa.free(old);
+                        entry.last_modified = dup;
+                        new_lm_owned = false;
+                    }
+                    if (new_vary) |vp| {
+                        // Maintain unique Vary signature invariant if 304 changed Vary to match a sibling.
+                        var cursor = bucket.variants.first;
+                        while (cursor) |node| {
+                            const sibling: *CacheEntry = @fieldParentPtr("variant_node", node);
+                            const next_node = node.next;
+                            if (sibling != entry and sibling.sameVarySignature(vp)) {
+                                self.unlinkAndDestroyEntryLocked(sibling, false);
+                            }
+                            cursor = next_node;
+                        }
+                        VaryPair.freeSlice(self.gpa, entry.vary);
+                        entry.vary = vp;
+                        new_vary_owned = false;
+                    }
+
+                    entry.payload.release(self.gpa);
+                    entry.payload = new_payload;
+                    resp_payload = new_payload.acquire();
+
+                    const now_ns = zio.Timestamp.now(.awake).toNanoseconds();
+                    const now_epoch_s: i64 = @intCast(zio.Timestamp.now(.real).toSeconds());
+                    const store_decision = policy.evaluateStoreability(
+                        new_payload.status,
+                        &new_payload.headers,
+                        has_auth,
+                        self.config.cache_authorized_requests,
+                        now_epoch_s,
+                    );
+                    const new_byte_size = computeEntryByteSize(
+                        new_payload,
+                        bucket.target.len,
+                        bucket.origin,
+                        entry.etag,
+                        entry.last_modified,
+                        entry.vary,
+                    );
+
+                    if (store_decision == null or new_byte_size > self.config.max_total_bytes) {
+                        self.unlinkAndDestroyEntryLocked(entry, true);
+                    } else {
+                        const decision = store_decision.?;
+                        self.total_bytes = self.total_bytes -| entry.byte_size + new_byte_size;
+                        entry.byte_size = new_byte_size;
+
+                        entry.stored_at_ns = now_ns;
+                        entry.base_age_s = policy.parseAgeSeconds(&new_payload.headers);
+                        entry.fresh_until_ns = now_ns +| decision.freshness_ns;
+                        entry.must_revalidate = decision.force_revalidate;
+
+                        bucket.variants.remove(&entry.variant_node);
+                        bucket.variants.append(&entry.variant_node);
+                        self.lru.remove(&entry.lru_node);
+                        self.lru.append(&entry.lru_node);
+
+                        while (self.total_bytes > self.config.max_total_bytes and self.lru.first != null) {
+                            const victim: *CacheEntry = @fieldParentPtr("lru_node", self.lru.first.?);
+                            if (victim == entry) {
+                                self.unlinkAndDestroyEntryLocked(entry, true);
+                                break;
+                            }
+                            self.unlinkAndDestroyEntryLocked(victim, true);
+                        }
+                    }
+                }
+            } else {
+                resp_payload = new_payload;
+            }
         } else {
-            try entry.headers.set(self.gpa, h.name, h.value);
+            resp_payload = new_payload;
         }
     }
-    if (not_modified_head.headers.get("ETag")) |new_etag| {
-        const dup = try self.gpa.dupe(u8, new_etag);
-        if (entry.etag) |old| self.gpa.free(old);
-        entry.etag = dup;
-    }
-    if (not_modified_head.headers.get("Last-Modified")) |new_lm| {
-        const dup = try self.gpa.dupe(u8, new_lm);
-        if (entry.last_modified) |old| self.gpa.free(old);
-        entry.last_modified = dup;
-    }
 
-    const ex = try CachedExchange.createFromEntry(self.gpa, entry);
-    self.revalidated_hits += 1;
+    if (new_etag_owned) if (new_etag) |e| self.gpa.free(e);
+    if (new_lm_owned) if (new_lm) |lm| self.gpa.free(lm);
+    if (new_vary_owned) if (new_vary) |vp| VaryPair.freeSlice(self.gpa, vp);
 
-    const cc = CacheControl.parseHeaders(&entry.headers);
-    if (cc.no_store) {
-        // Server transitioned the resource to `no-store`: serve this revalidated
-        // snapshot once and immediately evict the entry from cache.
-        self.removeEntryLocked(entry);
-        return ex;
-    }
-
-    const now_ns = zio.Timestamp.now(.awake).toNanoseconds();
-    entry.stored_at_ns = now_ns;
-    entry.fresh_until_ns = now_ns +| computeFreshnessNs(cc, &entry.headers);
-    entry.must_revalidate = cc.no_cache;
-
-    self.lru.remove(&entry.lru_node);
-    self.lru.append(&entry.lru_node);
-    return ex;
+    const extra_hdrs = response_only_headers;
+    response_only_headers = null;
+    return CachedExchange.createFromPayload(self.gpa, resp_payload, extra_hdrs) catch |err| {
+        if (extra_hdrs) |h| {
+            var copy = h;
+            copy.deinit(self.gpa);
+        }
+        resp_payload.release(self.gpa);
+        return err;
+    };
 }
 
 // ---------------------------------------------------------------------------
 // Exchange implementations
 // ---------------------------------------------------------------------------
 
-/// Synthesized zero-network `Exchange` served directly from a cached entry (or 504 on `only-if-cached`).
+/// Synthesized zero-network `Exchange` served directly from a refcounted `EntryPayload`
+/// (zero body memcpy on cache hit) or synthesized `504 Gateway Timeout` on `only-if-cached`.
 const CachedExchange = struct {
     gpa: Allocator,
+    payload: ?*EntryPayload = null,
+    /// Owned header override (used for 504 Gateway Timeout, updated `Age`, or 304 `Set-Cookie`).
+    owned_headers: bool = false,
     head: h1.ResponseHead,
-    head_taken: bool = false,
-    body_owned: []u8,
     body_reader: Reader,
-    dummy_writer: Writer,
 
-    fn createFromEntry(gpa: Allocator, entry: *const CacheEntry) !Transport.Exchange {
+    fn createFromPayload(gpa: Allocator, payload: *EntryPayload, headers_override: ?http.Headers) !Transport.Exchange {
         const ex = try gpa.create(CachedExchange);
-        errdefer gpa.destroy(ex);
-
-        const reason_copy = try gpa.dupe(u8, entry.reason);
-        errdefer gpa.free(reason_copy);
-        var hdrs_copy = try cloneHttpHeaders(gpa, &entry.headers);
-        errdefer hdrs_copy.deinit(gpa);
-        const body_copy = try gpa.dupe(u8, entry.body);
-        errdefer gpa.free(body_copy);
-
-        const body_forbidden = std.mem.eql(u8, entry.bucket.method, "HEAD") or entry.status.forbidsResponseBody();
-        const framing: h1.ResponseFraming = if (body_forbidden) .none else .{ .fixed = body_copy.len };
+        const body_slice: []const u8 = if (payload.body_forbidden) "" else payload.body.bytes;
+        const framing: h1.ResponseFraming = if (payload.body_forbidden) .none else .{ .fixed = body_slice.len };
 
         ex.* = .{
             .gpa = gpa,
+            .payload = payload,
+            .owned_headers = headers_override != null,
             .head = .{
-                .version = .http1_1,
-                .status = entry.status,
-                .reason = reason_copy,
-                .headers = hdrs_copy,
+                .version = .@"HTTP/1.1",
+                .status = payload.status,
+                .reason = payload.reason,
+                .headers = headers_override orelse payload.headers,
                 .framing = framing,
                 .keep_alive = true,
             },
-            .body_owned = body_copy,
-            .body_reader = .fixed(if (body_forbidden) "" else body_copy),
-            .dummy_writer = .fixed(&.{}),
+            .body_reader = .fixed(body_slice),
         };
         return ex.handle();
     }
@@ -751,22 +956,22 @@ const CachedExchange = struct {
         const ex = try gpa.create(CachedExchange);
         errdefer gpa.destroy(ex);
 
-        const reason_copy = try gpa.dupe(u8, "Gateway Timeout");
+        const reason_copy = try gpa.dupe(u8, http.statusReasonPhrase(.gateway_timeout));
         errdefer gpa.free(reason_copy);
 
         ex.* = .{
             .gpa = gpa,
+            .payload = null,
+            .owned_headers = true,
             .head = .{
-                .version = .http1_1,
+                .version = .@"HTTP/1.1",
                 .status = .gateway_timeout,
                 .reason = reason_copy,
                 .headers = .empty,
                 .framing = .{ .fixed = 0 },
                 .keep_alive = true,
             },
-            .body_owned = &.{},
             .body_reader = .fixed(""),
-            .dummy_writer = .fixed(&.{}),
         };
         return ex.handle();
     }
@@ -778,7 +983,6 @@ const CachedExchange = struct {
                 .writer = writerImpl,
                 .unwrapWriteError = unwrapWriteErrorImpl,
                 .receiveHead = receiveHeadImpl,
-                .takeHead = takeHeadImpl,
                 .reader = readerImpl,
                 .unwrapReadError = unwrapReadErrorImpl,
                 .deinit = deinitImpl,
@@ -786,9 +990,8 @@ const CachedExchange = struct {
         };
     }
 
-    fn writerImpl(ptr: *anyopaque) *Writer {
-        const self: *CachedExchange = @ptrCast(@alignCast(ptr));
-        return &self.dummy_writer;
+    fn writerImpl(_: *anyopaque) *Writer {
+        return @constCast(&Writer.failing);
     }
 
     fn unwrapWriteErrorImpl(_: *const anyopaque) ?anyerror {
@@ -798,13 +1001,6 @@ const CachedExchange = struct {
     fn receiveHeadImpl(ptr: *anyopaque) anyerror!*const h1.ResponseHead {
         const self: *CachedExchange = @ptrCast(@alignCast(ptr));
         return &self.head;
-    }
-
-    fn takeHeadImpl(ptr: *anyopaque) ?h1.ResponseHead {
-        const self: *CachedExchange = @ptrCast(@alignCast(ptr));
-        if (self.head_taken) return null;
-        self.head_taken = true;
-        return self.head;
     }
 
     fn readerImpl(ptr: *anyopaque) *Reader {
@@ -818,28 +1014,53 @@ const CachedExchange = struct {
 
     fn deinitImpl(ptr: *anyopaque) void {
         const self: *CachedExchange = @ptrCast(@alignCast(ptr));
-        if (!self.head_taken) self.head.deinit(self.gpa);
-        if (self.body_owned.len > 0) self.gpa.free(self.body_owned);
+        if (self.payload) |p| {
+            if (self.owned_headers) {
+                self.head.headers.deinit(self.gpa);
+            }
+            p.release(self.gpa);
+        } else {
+            self.head.deinit(self.gpa);
+        }
         self.gpa.destroy(self);
     }
 };
 
 /// Passthrough exchange that streams bytes directly to the caller while capturing
-/// cacheable responses until clean EOF (partial/aborted reads never enter the cache).
+/// cacheable responses until complete EOF (partial/aborted reads never enter the cache).
 const CachingExchange = struct {
+    const State = enum {
+        open,
+        head_received,
+        revalidated,
+        failed,
+    };
+
     cache: *CacheTransport,
-    method: []u8,
+    method: http.Method,
     origin: http.Origin,
     target: []u8,
     req_headers: http.Headers,
+    parse_options: h1.ParseOptions,
+    connect_timeout: zio.Timeout,
+    response_header_timeout: zio.Timeout,
+    read_idle_timeout: zio.Timeout,
+    expect_continue_timeout: ?zio.Duration,
+    close_connection: bool,
+
     inner: Transport.Exchange,
+    inner_alive: bool = true,
     revalidated_delegate: ?Transport.Exchange = null,
+    state: State = .open,
+    fail_err: ?anyerror = null,
     sent_validators: bool,
     has_auth: bool,
 
     // Captured response metadata for committing to cache on EOF
     capturing: bool = false,
     eof_reached: bool = false,
+    expected_fixed_len: ?u64 = null,
+    received_at_ns: u64 = 0,
     capture_status: http.Status = .ok,
     capture_reason: []u8 = &.{},
     capture_headers: http.Headers = .empty,
@@ -849,6 +1070,8 @@ const CachingExchange = struct {
 
     fn create(
         cache: *CacheTransport,
+        method: http.Method,
+        norm_target: []const u8,
         req: Transport.ExchangeRequest,
         inner: Transport.Exchange,
         sent_validators: bool,
@@ -858,38 +1081,42 @@ const CachingExchange = struct {
         const ex = try gpa.create(CachingExchange);
         errdefer gpa.destroy(ex);
 
-        const method_copy = try gpa.dupe(u8, req.method.name());
-        errdefer gpa.free(method_copy);
         const origin_copy = try req.origin.dupeOwned(gpa);
         errdefer {
             var o = origin_copy;
             o.deinitOwned(gpa);
         }
-        const target_copy = try gpa.dupe(u8, req.target);
+        const target_copy = try gpa.dupe(u8, norm_target);
         errdefer gpa.free(target_copy);
 
-        var req_hdrs: http.Headers = .empty;
+        var req_hdrs = try http.Headers.initSlice(gpa, req.headers);
         errdefer req_hdrs.deinit(gpa);
-        for (req.headers) |h| {
-            try req_hdrs.append(gpa, h.name, h.value);
-        }
 
         ex.* = .{
             .cache = cache,
-            .method = method_copy,
+            .method = method,
             .origin = origin_copy,
             .target = target_copy,
             .req_headers = req_hdrs,
+            .parse_options = req.parse_options,
+            .connect_timeout = req.connect_timeout,
+            .response_header_timeout = req.response_header_timeout,
+            .read_idle_timeout = req.read_idle_timeout,
+            .expect_continue_timeout = req.expect_continue_timeout,
+            .close_connection = req.close_connection,
             .inner = inner,
             .sent_validators = sent_validators,
             .has_auth = has_auth,
         };
+        // Non-empty buffer required so callers using `peek`/`takeByte`/`takeDelimiter`
+        // work identically on cache misses as on cache hits and uncached streams.
         ex.tee_reader = .{
             .vtable = &.{ .stream = teeStreamImpl },
-            .buffer = &.{},
+            .buffer = &ex.tee_buf,
             .seek = 0,
             .end = 0,
         };
+        _ = cache.active_exchanges.fetchAdd(1, .acq_rel);
         return ex;
     }
 
@@ -900,7 +1127,6 @@ const CachingExchange = struct {
                 .writer = writerImpl,
                 .unwrapWriteError = unwrapWriteErrorImpl,
                 .receiveHead = receiveHeadImpl,
-                .takeHead = takeHeadImpl,
                 .reader = readerImpl,
                 .unwrapReadError = unwrapReadErrorImpl,
                 .deinit = deinitImpl,
@@ -920,50 +1146,96 @@ const CachingExchange = struct {
 
     fn receiveHeadImpl(ptr: *anyopaque) anyerror!*const h1.ResponseHead {
         const self: *CachingExchange = @ptrCast(@alignCast(ptr));
-        const head = try self.inner.receiveHead();
+        switch (self.state) {
+            .revalidated => return self.revalidated_delegate.?.receiveHead(),
+            .head_received => return self.inner.receiveHead(),
+            .failed => return self.fail_err orelse error.ConnectionClosed,
+            .open => {},
+        }
 
-        // Handle 304 Not Modified conditional revalidation!
+        var head = try self.inner.receiveHead();
+
+        // Handle 304 Not Modified conditional revalidation.
         if (self.sent_validators and head.status == .not_modified) {
             const k: CacheKey = .{
                 .method = self.method,
                 .origin = self.origin,
                 .target = self.target,
             };
-            if (try self.cache.revalidateEntryWith304(k, self.req_headers.items(), head)) |deleg| {
+            if (try self.cache.revalidateEntryWith304(k, self.req_headers.items(), head, self.has_auth)) |deleg| {
                 self.inner.deinit();
+                self.inner_alive = false;
                 self.revalidated_delegate = deleg;
+                self.state = .revalidated;
                 return self.revalidated_delegate.?.receiveHead();
             }
+
+            // Cached entry was evicted between conditional injection and 304 response:
+            // fall back to an unconditional GET instead of leaking a raw 304.
+            self.inner.deinit();
+            self.inner_alive = false;
+            self.sent_validators = false;
+            self.inner = self.cache.inner.openExchange(.{
+                .method = self.method,
+                .origin = self.origin,
+                .target = self.target,
+                .headers = self.req_headers.items(),
+                .body = .none,
+                .parse_options = self.parse_options,
+                .connect_timeout = self.connect_timeout,
+                .response_header_timeout = self.response_header_timeout,
+                .read_idle_timeout = self.read_idle_timeout,
+                .expect_continue_timeout = self.expect_continue_timeout,
+                .close_connection = self.close_connection,
+            }) catch |err| {
+                self.state = .failed;
+                self.fail_err = err;
+                return err;
+            };
+            self.inner_alive = true;
+            head = self.inner.receiveHead() catch |err| {
+                self.state = .failed;
+                self.fail_err = err;
+                return err;
+            };
         }
 
-        if (isStatusCacheable(head.status)) {
-            const cc = CacheControl.parseHeaders(&head.headers);
-            const auth_ok = !self.has_auth or self.cache.config.cache_authorized_requests or cc.public or cc.must_revalidate;
-            const has_star_vary = if (head.headers.get("Vary")) |v| hasVaryWildcard(v) else false;
-            const freshness_ns = computeFreshnessNs(cc, &head.headers);
-            const has_validator = head.headers.has("ETag") or head.headers.has("Last-Modified");
+        const now_epoch_s: i64 = @intCast(zio.Timestamp.now(.real).toSeconds());
+        const fits_fixed = switch (head.framing) {
+            .fixed => |len| len <= self.cache.config.max_entry_bytes and len <= self.cache.config.max_total_bytes,
+            else => true,
+        };
+        if (fits_fixed and policy.evaluateStoreability(
+            head.status,
+            &head.headers,
+            self.has_auth,
+            self.cache.config.cache_authorized_requests,
+            now_epoch_s,
+        ) != null) {
+            const gpa = self.cache.gpa;
+            const reason_dup = try gpa.dupe(u8, head.reason);
+            errdefer gpa.free(reason_dup);
+            const hdrs_dup = try head.headers.clone(gpa);
+            self.capture_status = head.status;
+            self.capture_reason = reason_dup;
+            self.capture_headers = hdrs_dup;
+            self.received_at_ns = zio.Timestamp.now(.awake).toNanoseconds();
+            self.capturing = true;
 
-            if (auth_ok and !cc.no_store and !has_star_vary and (freshness_ns > 0 or has_validator)) {
-                const gpa = self.cache.gpa;
-                self.capture_status = head.status;
-                self.capture_reason = try gpa.dupe(u8, head.reason);
-                self.capture_headers = try cloneHttpHeaders(gpa, &head.headers);
-                self.capturing = true;
-
-                // Bodyless responses (HEAD / 204) have no bytes to read -> already at EOF!
-                if (head.framing == .none) {
-                    self.eof_reached = true;
-                }
+            // Fixed-length readers may satisfy `readSliceAll(len)` without a trailing 0-byte
+            // read, so track `expected_fixed_len` to detect exact EOF during capture.
+            switch (head.framing) {
+                .none => self.eof_reached = true,
+                .fixed => |len| {
+                    self.expected_fixed_len = len;
+                    if (len == 0) self.eof_reached = true;
+                },
+                else => self.expected_fixed_len = null,
             }
         }
 
+        self.state = .head_received;
         return head;
-    }
-
-    fn takeHeadImpl(ptr: *anyopaque) ?h1.ResponseHead {
-        const self: *CachingExchange = @ptrCast(@alignCast(ptr));
-        if (self.revalidated_delegate) |*d| return d.takeHead();
-        return self.inner.takeHead();
     }
 
     fn readerImpl(ptr: *anyopaque) *Reader {
@@ -977,29 +1249,46 @@ const CachingExchange = struct {
         const self: *CachingExchange = @fieldParentPtr("tee_reader", r);
         const inner_r = self.inner.reader();
 
-        const max_n = @min(self.tee_buf.len, limit.minInt(self.tee_buf.len));
-        if (max_n == 0) return 0;
+        if (!self.capturing) {
+            return inner_r.stream(w, limit);
+        }
 
-        const n = inner_r.readSliceShort(self.tee_buf[0..max_n]) catch |err| {
+        // Non-blocking chunk read via `peekGreedy(1)` preserves incremental streaming
+        // latency (never stalls waiting to fill a large scratch buffer).
+        const avail = inner_r.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => {
+                self.eof_reached = true;
+                return error.EndOfStream;
+            },
+            error.ReadFailed => {
+                self.abortCapture();
+                return error.ReadFailed;
+            },
+        };
+
+        const n = limit.minInt(avail.len);
+        if (n == 0) return 0;
+        const slice = avail[0..n];
+
+        w.writeAll(slice) catch |err| {
             self.abortCapture();
             return err;
         };
-        if (n == 0) {
-            self.eof_reached = true;
-            return error.EndOfStream;
-        }
+        inner_r.toss(n);
 
-        if (self.capturing) {
-            if (self.capture_body.items.len + n > self.cache.config.max_entry_bytes) {
+        const max_cap = @min(self.cache.config.max_entry_bytes, self.cache.config.max_total_bytes);
+        if (self.capture_body.items.len + n > max_cap) {
+            self.abortCapture();
+        } else {
+            self.capture_body.appendSlice(self.cache.gpa, slice) catch {
                 self.abortCapture();
-            } else {
-                self.capture_body.appendSlice(self.cache.gpa, self.tee_buf[0..n]) catch {
-                    self.abortCapture();
-                };
+            };
+            if (self.expected_fixed_len) |expected| {
+                if (self.capture_body.items.len == expected) {
+                    self.eof_reached = true;
+                }
             }
         }
-
-        try w.writeAll(self.tee_buf[0..n]);
         return n;
     }
 
@@ -1019,43 +1308,56 @@ const CachingExchange = struct {
         const self: *CachingExchange = @ptrCast(@alignCast(ptr));
         const gpa = self.cache.gpa;
 
-        // Commit to cache ONLY if capturing succeeded all the way to clean EOF (I-CACHE-2).
-        if (self.capturing and self.eof_reached) {
-            self.cache.storeEntry(
-                self.method,
-                self.origin,
-                self.target,
-                self.req_headers.items(),
-                self.has_auth,
-                self.capture_status,
-                self.capture_reason,
-                &self.capture_headers,
-                self.capture_body.items,
-            ) catch {};
+        // Commit to cache only if capturing succeeded through complete response EOF
+        // and the caller actually consumed all buffered bytes from `tee_reader`.
+        if (self.capturing and self.eof_reached and self.tee_reader.bufferedLen() == 0) {
+            if (self.capture_body.toOwnedSlice(gpa)) |body_owned| {
+                const reason_moved = self.capture_reason;
+                self.capture_reason = &.{};
+                self.cache.commitOwnedEntry(
+                    self.method,
+                    self.origin,
+                    self.target,
+                    self.req_headers.items(),
+                    self.has_auth,
+                    self.capture_status,
+                    self.received_at_ns,
+                    reason_moved,
+                    &self.capture_headers,
+                    body_owned,
+                );
+            } else |_| {}
         }
 
         if (self.revalidated_delegate) |*d| d.deinit();
-        self.inner.deinit();
+        if (self.inner_alive) self.inner.deinit();
 
         if (self.capture_reason.len > 0) gpa.free(self.capture_reason);
         self.capture_headers.deinit(gpa);
         self.capture_body.deinit(gpa);
         self.req_headers.deinit(gpa);
-        gpa.free(self.method);
         var o = self.origin;
         o.deinitOwned(gpa);
         gpa.free(self.target);
+        const cache = self.cache;
         gpa.destroy(self);
+        _ = cache.active_exchanges.fetchSub(1, .acq_rel);
     }
 };
 
 /// Passthrough exchange for unsafe methods that invalidates cached GET/HEAD entries
 /// (effective target plus same-origin `Location` / `Content-Location`) per RFC 9111 §4.4.
 const InvalidatingExchange = struct {
+    const State = enum {
+        open,
+        head_received,
+    };
+
     cache: *CacheTransport,
     origin: http.Origin,
     target: []u8,
     inner: Transport.Exchange,
+    state: State = .open,
 
     fn handle(self: *InvalidatingExchange) Transport.Exchange {
         return .{
@@ -1064,7 +1366,6 @@ const InvalidatingExchange = struct {
                 .writer = writerImpl,
                 .unwrapWriteError = unwrapWriteErrorImpl,
                 .receiveHead = receiveHeadImpl,
-                .takeHead = takeHeadImpl,
                 .reader = readerImpl,
                 .unwrapReadError = unwrapReadErrorImpl,
                 .deinit = deinitImpl,
@@ -1084,8 +1385,13 @@ const InvalidatingExchange = struct {
 
     fn receiveHeadImpl(ptr: *anyopaque) anyerror!*const h1.ResponseHead {
         const self: *InvalidatingExchange = @ptrCast(@alignCast(ptr));
+        switch (self.state) {
+            .head_received => return self.inner.receiveHead(),
+            .open => {},
+        }
+
         const head = try self.inner.receiveHead();
-        const code = head.status.code();
+        const code = http.statusCode(head.status);
         if (code >= 200 and code <= 399) {
             self.cache.invalidateUrl(self.origin, self.target);
             if (head.headers.get("Location")) |loc| {
@@ -1095,32 +1401,43 @@ const InvalidatingExchange = struct {
                 self.invalidateRelatedLocation(cloc);
             }
         }
+        self.state = .head_received;
         return head;
     }
 
     fn invalidateRelatedLocation(self: *InvalidatingExchange, raw_loc: []const u8) void {
-        const loc = std.mem.trim(u8, raw_loc, " \t");
+        const loc = http.trimOws(raw_loc);
         if (loc.len == 0) return;
-        if (loc[0] == '/') {
-            // Same-origin origin-form path
-            self.cache.invalidateUrl(self.origin, loc);
-            return;
-        }
-        if (std.Uri.parse(loc)) |uri| {
-            var hbuf: [http.Origin.max_host_len]u8 = undefined;
-            if (http.Origin.fromUri(uri, &hbuf)) |loc_origin| {
-                if (loc_origin.eql(self.origin)) {
-                    const scheme_sep = std.mem.find(u8, loc, "://") orelse return;
-                    const slash = std.mem.findScalarPos(u8, loc, scheme_sep + 3, '/') orelse return;
-                    self.cache.invalidateUrl(self.origin, loc[slash..]);
-                }
-            } else |_| {}
-        } else |_| {}
-    }
 
-    fn takeHeadImpl(ptr: *anyopaque) ?h1.ResponseHead {
-        const self: *InvalidatingExchange = @ptrCast(@alignCast(ptr));
-        return self.inner.takeHead();
+        // Build base URL for `(self.origin, self.target)` so relative, scheme-relative,
+        // and `#fragment`-bearing `Location` / `Content-Location` values resolve accurately.
+        const base_url = switch (self.origin) {
+            .net => |n| if (self.origin.isIpv6())
+                self.cache.gpa.print("{s}://[{s}]:{d}{s}", .{ @tagName(n.scheme), n.host, n.port, self.target }) catch return
+            else
+                self.cache.gpa.print("{s}://{s}:{d}{s}", .{ @tagName(n.scheme), n.host, n.port, self.target }) catch return,
+            .unix => {
+                if (loc[0] == '/') {
+                    const clean = if (std.mem.findScalar(u8, loc, '#')) |hash| loc[0..hash] else loc;
+                    self.cache.invalidateUrl(self.origin, normalizeTarget(clean));
+                }
+                return;
+            },
+        };
+        defer self.cache.gpa.free(base_url);
+
+        const base_uri = std.Uri.parse(base_url) catch return;
+        const resolved = http.resolveRedirectUrl(self.cache.gpa, base_uri, loc) catch return;
+        defer self.cache.gpa.free(resolved);
+
+        const uri = std.Uri.parse(resolved) catch return;
+        var hbuf: [http.Origin.max_host_len]u8 = undefined;
+        const loc_origin = http.Origin.fromUri(uri, &hbuf) catch return;
+        if (!loc_origin.eql(self.origin)) return;
+
+        const target = http.extractRequestTargetAlloc(self.cache.gpa, resolved) catch return;
+        defer self.cache.gpa.free(target);
+        self.cache.invalidateUrl(self.origin, normalizeTarget(target));
     }
 
     fn readerImpl(ptr: *anyopaque) *Reader {
@@ -1140,113 +1457,34 @@ const InvalidatingExchange = struct {
         var o = self.origin;
         o.deinitOwned(gpa);
         gpa.free(self.target);
+        const cache = self.cache;
         gpa.destroy(self);
+        _ = cache.active_exchanges.fetchSub(1, .acq_rel);
     }
 };
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn isStatusCacheable(status: http.Status) bool {
-    return switch (status.code()) {
-        200, 203, 204, 206, 300, 301, 404, 410 => true,
-        else => false,
-    };
+fn computeEntryByteSize(
+    payload: *const EntryPayload,
+    target_len: usize,
+    origin: http.Origin,
+    etag: ?[]const u8,
+    last_modified: ?[]const u8,
+    vary: []const VaryPair,
+) usize {
+    var total: usize = payload.body.bytes.len + payload.reason.len + payload.headers.byteSize() +
+        target_len + origin.hostOrPath().len + 128;
+    if (etag) |e| total += e.len;
+    if (last_modified) |lm| total += lm.len;
+    for (vary) |vp| total += vp.name.len + vp.value.len;
+    return total;
 }
 
-/// Computes RFC 9111 §4.2 freshness lifetime in nanoseconds:
-/// `Cache-Control: max-age` takes precedence over `Expires - Date` (or local clock),
-/// adjusted by `Age`.
-fn computeFreshnessNs(cc: CacheControl, headers: *const http.Headers) u64 {
-    if (cc.no_cache) return 0;
-
-    const age_s: u64 = if (headers.get("Age")) |age_raw|
-        std.fmt.parseInt(u64, std.mem.trim(u8, age_raw, " \t"), 10) catch 0
-    else
-        0;
-
-    if (cc.max_age_s) |secs| {
-        if (secs <= age_s) return 0;
-        return (secs - age_s) *| std.time.ns_per_s;
-    }
-
-    if (headers.get("Expires")) |exp_raw| {
-        const exp_epoch = http.parseHttpDate(std.mem.trim(u8, exp_raw, " \t")) orelse return 0;
-        const base_epoch: i64 = if (headers.get("Date")) |date_raw|
-            http.parseHttpDate(std.mem.trim(u8, date_raw, " \t")) orelse
-                @as(i64, @intCast(zio.Timestamp.now(.real).toSeconds()))
-        else
-            @as(i64, @intCast(zio.Timestamp.now(.real).toSeconds()));
-
-        if (exp_epoch <= base_epoch) return 0;
-        const lifetime_s: u64 = @intCast(exp_epoch - base_epoch);
-        if (lifetime_s <= age_s) return 0;
-        return (lifetime_s - age_s) *| std.time.ns_per_s;
-    }
-
-    return 0;
-}
-
-fn firstHeaderSlice(headers: []const http.Header, name: []const u8) ?[]const u8 {
-    for (headers) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
-    }
-    return null;
-}
-
-fn hasVaryWildcard(vary_raw: []const u8) bool {
-    var it = std.mem.splitScalar(u8, vary_raw, ',');
-    while (it.next()) |tok| {
-        if (std.mem.eql(u8, std.mem.trim(u8, tok, " \t"), "*")) return true;
-    }
-    return false;
-}
-
-fn captureVaryPairs(
-    gpa: Allocator,
-    resp_headers: *const http.Headers,
-    req_headers: []const http.Header,
-) Allocator.Error![]VaryPair {
-    var list: std.ArrayList(VaryPair) = .empty;
-    errdefer {
-        for (list.items) |vp| {
-            gpa.free(vp.name);
-            gpa.free(vp.value);
-        }
-        list.deinit(gpa);
-    }
-
-    var it = resp_headers.valueIterator("Vary");
-    while (it.next()) |raw_vary| {
-        var toks = std.mem.splitScalar(u8, raw_vary, ',');
-        while (toks.next()) |raw_tok| {
-            const name = std.mem.trim(u8, raw_tok, " \t");
-            if (name.len == 0) continue;
-            const val = firstHeaderSlice(req_headers, name) orelse "";
-            const name_copy = try gpa.dupe(u8, name);
-            errdefer gpa.free(name_copy);
-            const val_copy = try gpa.dupe(u8, val);
-            try list.append(gpa, .{ .name = name_copy, .value = val_copy });
-        }
-    }
-    return list.toOwnedSlice(gpa);
-}
-
-fn cloneHttpHeaders(gpa: Allocator, src: *const http.Headers) !http.Headers {
-    var out: http.Headers = .empty;
-    errdefer out.deinit(gpa);
-    for (src.items()) |h| {
-        try out.append(gpa, h.name, h.value);
-    }
-    return out;
-}
-
-// ---------------------------------------------------------------------------
+// ===========================================================================
 // Tests
-// ---------------------------------------------------------------------------
+// ===========================================================================
 
 const MockTransport = @import("testing/MockTransport.zig");
+const RetryTransport = @import("RetryTransport.zig");
 const Client = @import("Client.zig");
 
 test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cached 504, and Location invalidation" {
@@ -1257,16 +1495,16 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
     var mock: MockTransport = .init(gpa);
     defer mock.deinit();
 
-    // 1. Vary: Accept-Language -> en variant
     try mock.pushResponse(.{
         .status = .ok,
         .headers = &.{
             .{ .name = "Cache-Control", .value = "max-age=60" },
             .{ .name = "Vary", .value = "Accept-Language" },
+            .{ .name = "Set-Cookie", .value = "sid=first-call-only" },
+            .{ .name = "Keep-Alive", .value = "timeout=5" },
         },
         .body = "en-body",
     });
-    // 2. Vary: Accept-Language -> zh variant (MUST coexist with en variant!)
     try mock.pushResponse(.{
         .status = .ok,
         .headers = &.{
@@ -1275,7 +1513,6 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         },
         .body = "zh-body",
     });
-    // 3. Expires + Date freshness (no Cache-Control header!)
     try mock.pushResponse(.{
         .status = .ok,
         .headers = &.{
@@ -1284,12 +1521,13 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         },
         .body = "expires-cached",
     });
-    // 4. POST /submit returning 201 Created + Location: /items invalidates /items (all Vary variants!)
+    // Safe OPTIONS must NOT invalidate cached GET entries.
+    try mock.pushResponse(.{ .status = .no_content });
+    // POST /submit returning 201 + relative Location with fragment invalidates /items.
     try mock.pushResponse(.{
         .status = .created,
-        .headers = &.{.{ .name = "Location", .value = "/items" }},
+        .headers = &.{.{ .name = "Location", .value = "/items#top" }},
     });
-    // 5. Next GET /items misses cache and re-fetches from upstream
     try mock.pushResponse(.{
         .status = .ok,
         .body = "after-location-invalidation",
@@ -1301,7 +1539,6 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
     var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
     defer client.deinit();
 
-    // Populate both `en` and `zh` variants under the SAME URL `/items`
     {
         var r_en = try client.fetch(.{
             .url = "http://api.example/items",
@@ -1309,6 +1546,8 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         });
         defer r_en.deinit();
         try std.testing.expectEqualStrings("en-body", r_en.body);
+        // Live miss response still receives Set-Cookie.
+        try std.testing.expectEqualStrings("sid=first-call-only", r_en.headers.get("Set-Cookie").?);
 
         var r_zh = try client.fetch(.{
             .url = "http://api.example/items",
@@ -1318,7 +1557,7 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         try std.testing.expectEqualStrings("zh-body", r_zh.body);
     }
 
-    // Both variants MUST hit cache with ZERO additional upstream calls!
+    // Both variants hit cache with zero upstream calls AND Set-Cookie / Keep-Alive stripped!
     {
         var hit_en = try client.fetch(.{
             .url = "http://api.example/items",
@@ -1326,6 +1565,8 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         });
         defer hit_en.deinit();
         try std.testing.expectEqualStrings("en-body", hit_en.body);
+        try std.testing.expect(!hit_en.headers.has("Set-Cookie"));
+        try std.testing.expect(!hit_en.headers.has("Keep-Alive"));
 
         var hit_zh = try client.fetch(.{
             .url = "http://api.example/items",
@@ -1337,7 +1578,7 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         try std.testing.expectEqual(@as(u64, 2), cache.stats().hits);
     }
 
-    // `only-if-cached` on uncached URL returns 504 Gateway Timeout WITHOUT hitting upstream
+    // `only-if-cached` on uncached URL returns 504 Gateway Timeout without upstream I/O
     {
         var miss = try client.fetch(.{
             .url = "http://api.example/never-cached",
@@ -1360,7 +1601,22 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         try std.testing.expectEqual(@as(usize, 3), mock.requests().len);
     }
 
-    // POST /submit with `Location: /items` invalidates `/items` per RFC 9111 §4.4
+    // OPTIONS /items MUST NOT invalidate GET /items
+    {
+        var ro = try client.fetch(.{ .method = .OPTIONS, .url = "http://api.example/items" });
+        defer ro.deinit();
+        try std.testing.expectEqual(@as(usize, 4), mock.requests().len);
+
+        var still_cached = try client.fetch(.{
+            .url = "http://api.example/items",
+            .headers = &.{.{ .name = "Accept-Language", .value = "en" }},
+        });
+        defer still_cached.deinit();
+        try std.testing.expectEqualStrings("en-body", still_cached.body);
+        try std.testing.expectEqual(@as(usize, 4), mock.requests().len);
+    }
+
+    // POST /submit with `Location: /items#top` invalidates `/items` per RFC 9111 §4.4
     {
         var rp = try client.fetch(.{ .method = .POST, .url = "http://api.example/submit" });
         defer rp.deinit();
@@ -1372,11 +1628,11 @@ test "CacheTransport multi-variant Vary coexistence, Expires header, only-if-cac
         });
         defer after.deinit();
         try std.testing.expectEqualStrings("after-location-invalidation", after.body);
-        try std.testing.expectEqual(@as(usize, 5), mock.requests().len);
+        try std.testing.expectEqual(@as(usize, 6), mock.requests().len);
     }
 }
 
-test "CacheTransport performs ETag conditional revalidation (304 Not Modified), 304 no-store eviction, and LRU" {
+test "CacheTransport ETag/Last-Modified 304 revalidation, 304 no-store eviction, multi-value headers, and LRU order" {
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{});
     defer rt.deinit();
@@ -1384,25 +1640,38 @@ test "CacheTransport performs ETag conditional revalidation (304 Not Modified), 
     var mock: MockTransport = .init(gpa);
     defer mock.deinit();
 
-    // 1. Response with ETag + no-cache
+    // 1. Response with ETag + Last-Modified + no-cache
     try mock.pushResponse(.{
         .status = .ok,
         .headers = &.{
             .{ .name = "Cache-Control", .value = "no-cache" },
             .{ .name = "ETag", .value = "\"v1\"" },
-            .{ .name = "X-Version", .value = "1" },
+            .{ .name = "Last-Modified", .value = "Wed, 21 Oct 2015 07:28:00 GMT" },
+            .{ .name = "X-Tag", .value = "old1" },
+            .{ .name = "X-Tag", .value = "old2" },
         },
         .body = "cached-payload",
     });
-    // 2. Conditional request receives 304 Not Modified with updated max-age & header
+    // 2. 304 Not Modified with multiple X-Tag headers & max-age=120
     try mock.pushResponse(.{
         .status = .not_modified,
         .headers = &.{
             .{ .name = "Cache-Control", .value = "max-age=120" },
-            .{ .name = "X-Version", .value = "2" },
+            .{ .name = "X-Tag", .value = "new1" },
+            .{ .name = "X-Tag", .value = "new2" },
         },
     });
-    // 3 & 4. Two additional URLs to verify max_entries=2 LRU eviction
+    // 3. 304 transitioning entry to `no-store` (forced by request `Cache-Control: no-cache`)
+    try mock.pushResponse(.{
+        .status = .not_modified,
+        .headers = &.{.{ .name = "Cache-Control", .value = "no-store" }},
+    });
+    // 4-6. LRU test: cache A, cache B, touch A, cache C -> B evicted, A stays!
+    try mock.pushResponse(.{
+        .status = .ok,
+        .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+        .body = "a",
+    });
     try mock.pushResponse(.{
         .status = .ok,
         .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
@@ -1422,71 +1691,605 @@ test "CacheTransport performs ETag conditional revalidation (304 Not Modified), 
     var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
     defer client.deinit();
 
-    // Initial fetch stores payload + ETag
+    // Initial fetch stores payload + ETag + Last-Modified
     {
-        var r1 = try client.get("http://cdn.example/a");
+        var r1 = try client.get("http://cdn.example/item");
         defer r1.deinit();
         try std.testing.expectEqualStrings("cached-payload", r1.body);
+        try std.testing.expectEqual(@as(u64, 1), cache.stats().misses);
     }
 
-    // Second fetch sends If-None-Match: "v1", receives 304, returns 200 + cached body + merged X-Version: 2
+    // Second fetch sends both If-None-Match and If-Modified-Since, receives 304 with multi-value X-Tag
     {
-        var r2 = try client.get("http://cdn.example/a");
+        var r2 = try client.get("http://cdn.example/item");
         defer r2.deinit();
         try std.testing.expectEqual(http.Status.ok, r2.status);
         try std.testing.expectEqualStrings("cached-payload", r2.body);
-        try std.testing.expectEqualStrings("2", r2.headers.get("X-Version").?);
+
+        var tag_it = r2.headers.valueIterator("X-Tag");
+        try std.testing.expectEqualStrings("new1", tag_it.next().?);
+        try std.testing.expectEqualStrings("new2", tag_it.next().?);
+        try std.testing.expectEqual(@as(?[]const u8, null), tag_it.next());
 
         const second_req = mock.requests()[1];
         try std.testing.expectEqualStrings("\"v1\"", second_req.headers.get("If-None-Match").?);
+        try std.testing.expectEqualStrings("Wed, 21 Oct 2015 07:28:00 GMT", second_req.headers.get("If-Modified-Since").?);
         try std.testing.expectEqual(@as(u64, 1), cache.stats().revalidated_hits);
+        // Revalidated hit must NOT double-count as a miss.
+        try std.testing.expectEqual(@as(u64, 1), cache.stats().misses);
     }
 
-    // Third fetch is now fresh (max-age=120 from 304) -> 0 upstream calls!
+    // Force revalidation -> 304 `no-store` serves snapshot once and evicts entry
     {
-        var r3 = try client.get("http://cdn.example/a");
+        var r3 = try client.fetch(.{
+            .url = "http://cdn.example/item",
+            .headers = &.{.{ .name = "Cache-Control", .value = "no-cache" }},
+        });
         defer r3.deinit();
         try std.testing.expectEqualStrings("cached-payload", r3.body);
-        try std.testing.expectEqual(@as(usize, 2), mock.requests().len);
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
     }
 
-    // Fill cache beyond max_entries = 2 -> LRU evicts oldest entry
+    // True LRU order verification: cache /a, cache /b, hit /a (promotes /a), cache /c -> /b evicted, /a still hits!
     {
+        var ra = try client.get("http://cdn.example/a");
+        defer ra.deinit();
         var rb = try client.get("http://cdn.example/b");
         defer rb.deinit();
+        var ra_hit = try client.get("http://cdn.example/a");
+        defer ra_hit.deinit();
         var rc = try client.get("http://cdn.example/c");
         defer rc.deinit();
         try std.testing.expectEqual(@as(usize, 2), cache.stats().entries);
+
+        const reqs_before = mock.requests().len;
+        var ra_still = try client.get("http://cdn.example/a");
+        defer ra_still.deinit();
+        try std.testing.expectEqualStrings("a", ra_still.body);
+        try std.testing.expectEqual(reqs_before, mock.requests().len);
+
+        // Explicit invalidate() removes /a
+        cache.invalidate(.initNet(.http, "cdn.example", 80), "/a");
+        try std.testing.expectEqual(@as(usize, 1), cache.stats().entries);
     }
 }
 
-test "CacheTransport does not cache partially-read streaming responses" {
+test "CacheTransport partial streaming read does not cache, exact Content-Length read does cache, 304 OOM is leak-free" {
     const gpa = std.testing.allocator;
     const rt = try zio.Runtime.init(gpa, .{});
     defer rt.deinit();
 
-    var mock: MockTransport = .init(gpa);
-    defer mock.deinit();
+    // 1. Partial streaming read does NOT cache; exact Content-Length read DOES cache.
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
 
-    try mock.pushResponse(.{
-        .status = .ok,
-        .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
-        .body = "0123456789abcdef",
-    });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+            .body = "0123456789abcdef",
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+            .body = "exact16bytesbody",
+        });
 
-    var cache = CacheTransport.init(gpa, mock.transport(), .{});
-    defer cache.deinit();
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
 
-    var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
-    defer client.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
 
-    var req = try client.open(.{ .url = "http://api.example/partial" });
-    defer req.deinit();
-    var resp = try req.receiveHead();
-    var small: [4]u8 = undefined;
-    _ = try resp.reader().readSliceShort(&small);
-    // Drop BEFORE reading to EOF -> MUST NOT enter cache (I-CACHE-2)
-    resp.deinit();
+        {
+            var req = try client.open(.{ .url = "http://api.example/partial" });
+            defer req.deinit();
+            var resp = try req.receiveHead();
+            var small: [4]u8 = undefined;
+            _ = try resp.reader().readSliceShort(&small);
+            resp.deinit();
+            try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
+        }
 
-    try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
+        // Caller reads exact 16 bytes without an extra EOF read -> still commits cleanly!
+        {
+            var req = try client.open(.{ .url = "http://api.example/exact" });
+            defer req.deinit();
+            var resp = try req.receiveHead();
+            var exact: [16]u8 = undefined;
+            try resp.reader().readSliceAll(&exact);
+            resp.deinit();
+            try std.testing.expectEqual(@as(usize, 1), cache.stats().entries);
+        }
+    }
+
+    // 2. OOM inside revalidateEntryWith304 leaves existing cache entry intact with zero leaks/double-free.
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "ETag", .value = "\"v1\"" },
+            },
+            .body = "payload",
+        });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
+
+        const origin: http.Origin = .initNet(.http, "oom.example", 80);
+        {
+            var ex = try cache.transport().openExchange(.{ .method = .GET, .origin = origin, .target = "/r" });
+            defer ex.deinit();
+            _ = try ex.receiveHead();
+            const b = try ex.reader().allocRemaining(gpa, .limited(64));
+            gpa.free(b);
+        }
+
+        var not_mod_hdrs: http.Headers = .empty;
+        defer not_mod_hdrs.deinit(gpa);
+        try not_mod_hdrs.append(gpa, "Cache-Control", "max-age=60");
+        try not_mod_hdrs.append(gpa, "ETag", "\"v2\"");
+        try not_mod_hdrs.append(gpa, "Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT");
+        const not_mod: h1.ResponseHead = .{
+            .version = .@"HTTP/1.1",
+            .status = .not_modified,
+            .reason = "Not Modified",
+            .headers = not_mod_hdrs,
+            .framing = .none,
+            .keep_alive = true,
+        };
+
+        // Sweep every allocation fail-point during 304 merge to guarantee zero double-free / leak.
+        const saved_gpa = cache.gpa;
+        defer cache.gpa = saved_gpa;
+        var fail_idx: usize = 0;
+        while (fail_idx < 16) : (fail_idx += 1) {
+            var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+            cache.gpa = fa.allocator();
+            const res = cache.revalidateEntryWith304(
+                .{ .method = .GET, .origin = origin, .target = "/r" },
+                &.{},
+                &not_mod,
+                false,
+            );
+            if (res) |ex_opt| {
+                if (ex_opt) |ex| {
+                    var copy = ex;
+                    copy.deinit();
+                }
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+            }
+        }
+    }
+}
+
+test "CacheTransport -> RetryTransport stacking, 304 Set-Cookie isolation, evicted fallback, and multi-value Vary" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. Recommended stacking: CacheTransport -> RetryTransport -> MockTransport
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+
+        try mock.pushResponse(.{ .status = .service_unavailable });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "ETag", .value = "\"v1\"" },
+                .{ .name = "X-Rev", .value = "1" },
+            },
+            .body = "hello-stacked",
+        });
+        try mock.pushResponse(.{
+            .status = .not_modified,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "max-age=60" },
+                .{ .name = "X-Rev", .value = "2" },
+                .{ .name = "Set-Cookie", .value = "sid=fresh304" },
+                .{ .name = "Connection", .value = "keep-alive, X-Custom-Hop" },
+                .{ .name = "Keep-Alive", .value = "timeout=5" },
+                .{ .name = "X-Custom-Hop", .value = "drop-me" },
+            },
+        });
+
+        var retry = RetryTransport.init(mock.transport(), .{
+            .max_retries = 2,
+            .initial_backoff = .fromMilliseconds(1),
+        });
+        var cache = CacheTransport.init(gpa, retry.transport(), .{});
+        defer cache.deinit();
+
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
+
+        // First GET retries 503 -> 200 and stores in cache
+        {
+            var r1 = try client.get("http://stack.example/item");
+            defer r1.deinit();
+            try std.testing.expectEqualStrings("hello-stacked", r1.body);
+            try std.testing.expectEqual(@as(usize, 2), mock.requests().len);
+        }
+
+        // Second GET revalidates via 304 -> live response gets Set-Cookie, hop-by-hop dropped
+        {
+            var r2 = try client.get("http://stack.example/item");
+            defer r2.deinit();
+            try std.testing.expectEqualStrings("hello-stacked", r2.body);
+            try std.testing.expectEqualStrings("2", r2.headers.get("X-Rev").?);
+            try std.testing.expectEqualStrings("sid=fresh304", r2.headers.get("Set-Cookie").?);
+            try std.testing.expect(!r2.headers.has("Keep-Alive"));
+            try std.testing.expect(!r2.headers.has("X-Custom-Hop"));
+        }
+
+        // Third GET hits cache with 0 upstream calls and no Set-Cookie
+        {
+            var r3 = try client.get("http://stack.example/item");
+            defer r3.deinit();
+            try std.testing.expectEqualStrings("hello-stacked", r3.body);
+            try std.testing.expect(!r3.headers.has("Set-Cookie"));
+            try std.testing.expectEqual(@as(usize, 3), mock.requests().len);
+        }
+    }
+
+    // 2. 304 after entry eviction falls back cleanly to unconditional GET (and handles fallback open failure safely)
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "no-cache" },
+                .{ .name = "ETag", .value = "\"e1\"" },
+            },
+            .body = "v1",
+        });
+        try mock.pushResponse(.{ .status = .not_modified });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+            .body = "fresh-unconditional",
+        });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
+
+        const origin: http.Origin = .initNet(.http, "evict.example", 80);
+        {
+            var ex = try cache.transport().openExchange(.{ .method = .GET, .origin = origin, .target = "/r" });
+            defer ex.deinit();
+            _ = try ex.receiveHead();
+            const b = try ex.reader().allocRemaining(gpa, .limited(64));
+            gpa.free(b);
+        }
+
+        {
+            var ex = try cache.transport().openExchange(.{ .method = .GET, .origin = origin, .target = "/r" });
+            defer ex.deinit();
+            cache.clear();
+
+            const head = try ex.receiveHead();
+            try std.testing.expectEqual(http.Status.ok, head.status);
+            const b = try ex.reader().allocRemaining(gpa, .limited(64));
+            defer gpa.free(b);
+            try std.testing.expectEqualStrings("fresh-unconditional", b);
+            try std.testing.expectEqual(@as(usize, 3), mock.requests().len);
+            try std.testing.expect(!mock.requests()[2].headers.has("If-None-Match"));
+        }
+    }
+
+    // 3. Multi-value Vary + Vary: * non-cacheable + concurrent zio.Group access
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "max-age=60" },
+                .{ .name = "Vary", .value = "Accept-Language" },
+                .{ .name = "Vary", .value = "*" },
+            },
+            .body = "never-cached",
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "max-age=60" },
+                .{ .name = "Vary", .value = "Accept-Language" },
+            },
+            .body = "en-fr",
+        });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
+
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
+
+        var r_star = try client.get("http://vary.example/star");
+        defer r_star.deinit();
+        try std.testing.expectEqual(@as(usize, 0), cache.stats().entries);
+
+        var r1 = try client.fetch(.{
+            .url = "http://vary.example/doc",
+            .headers = &.{
+                .{ .name = "Accept-Language", .value = "en" },
+                .{ .name = "Accept-Language", .value = "fr" },
+            },
+        });
+        defer r1.deinit();
+
+        // Concurrent hits against the same cached variant via zio.Group
+        const ReaderTask = struct {
+            ok: std.atomic.Value(u32) = .init(0),
+            fn run(self: *@This(), c: *Client) void {
+                var r = c.fetch(.{
+                    .url = "http://vary.example/doc",
+                    .headers = &.{
+                        .{ .name = "Accept-Language", .value = "en" },
+                        .{ .name = "Accept-Language", .value = "fr" },
+                    },
+                }) catch return;
+                defer r.deinit();
+                if (std.mem.eql(u8, r.body, "en-fr")) {
+                    _ = self.ok.fetchAdd(1, .acq_rel);
+                }
+            }
+        };
+        var task_state: ReaderTask = .{};
+        var grp: zio.Group = .init;
+        for (0..6) |_| try grp.spawn(ReaderTask.run, .{ &task_state, &client });
+        try grp.wait();
+        try std.testing.expectEqual(@as(u32, 6), task_state.ok.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 2), mock.requests().len);
+        try std.testing.expectEqual(@as(u64, 6), cache.stats().hits);
+    }
+}
+
+test "CacheTransport guards Cookie bypass, Authorization must-revalidate, buffered miss takeDelimiter, Vary LRU, and 3-layer stack" {
+    const gpa = std.testing.allocator;
+    const rt = try zio.Runtime.init(gpa, .{});
+    defer rt.deinit();
+
+    // 1. Streaming cache miss supports buffered takeDelimiter('\n') and still commits to cache on EOF.
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+            .body = "row1\nrow2\n",
+        });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
+
+        var req = try client.open(.{ .url = "http://stream.example/rows" });
+        defer req.deinit();
+        var stream = try req.receiveHead();
+        try std.testing.expectEqualStrings("row1", (try stream.reader().takeDelimiter('\n')).?);
+        try std.testing.expectEqualStrings("row2", (try stream.reader().takeDelimiter('\n')).?);
+        try std.testing.expectEqual(@as(?[]u8, null), try stream.reader().takeDelimiter('\n'));
+        stream.deinit();
+
+        var hit = try client.get("http://stream.example/rows");
+        defer hit.deinit();
+        try std.testing.expectEqualStrings("row1\nrow2\n", hit.body);
+        try std.testing.expectEqual(@as(u64, 1), cache.stats().hits);
+    }
+
+    // 2. Requests carrying Cookie or Authorization bypass cache lookup & storage by default.
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "private, max-age=60" }},
+            .body = "session-a",
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "private, max-age=60" }},
+            .body = "session-b",
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{.{ .name = "Cache-Control", .value = "max-age=60" }},
+            .body = "anon-public",
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "must-revalidate, max-age=60" },
+                .{ .name = "ETag", .value = "\"u1\"" },
+            },
+            .body = "secret-u1",
+        });
+        try mock.pushResponse(.{
+            .status = .unauthorized,
+            .body = "denied",
+        });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
+
+        var c1 = try client.fetch(.{
+            .url = "http://app.example/me",
+            .headers = &.{.{ .name = "Cookie", .value = "sid=a" }},
+        });
+        defer c1.deinit();
+        var c2 = try client.fetch(.{
+            .url = "http://app.example/me",
+            .headers = &.{.{ .name = "Cookie", .value = "sid=b" }},
+        });
+        defer c2.deinit();
+        try std.testing.expectEqualStrings("session-b", c2.body);
+        try std.testing.expectEqual(@as(u64, 0), cache.stats().hits);
+
+        // Anonymous cached entry must NOT be served to an Authorization request, and user1's
+        // ETag must never leak into user2's request.
+        var anon = try client.get("http://app.example/vault");
+        defer anon.deinit();
+        try std.testing.expectEqualStrings("anon-public", anon.body);
+
+        var a1 = try client.fetch(.{
+            .url = "http://app.example/vault",
+            .headers = &.{.{ .name = "Authorization", .value = "Bearer user1" }},
+        });
+        defer a1.deinit();
+        try std.testing.expectEqualStrings("secret-u1", a1.body);
+
+        var a2 = try client.fetch(.{
+            .url = "http://app.example/vault",
+            .headers = &.{.{ .name = "Authorization", .value = "Bearer user2" }},
+        });
+        defer a2.deinit();
+        try std.testing.expectEqual(http.Status.unauthorized, a2.status);
+        try std.testing.expect(!mock.requests()[4].headers.has("If-None-Match"));
+        try std.testing.expectEqual(@as(u64, 0), cache.stats().hits);
+    }
+
+    // 2b. Newer Vary variant is not shadowed by an older empty-Vary entry (reverse scan order).
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{ .{ .name = "Cache-Control", .value = "no-cache" }, .{ .name = "ETag", .value = "\"v0\"" } },
+            .body = "old-unvaried",
+        });
+        try mock.pushResponse(.{
+            .status = .ok,
+            .headers = &.{
+                .{ .name = "Cache-Control", .value = "max-age=60" },
+                .{ .name = "Vary", .value = "Accept-Language" },
+            },
+            .body = "new-en",
+        });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{});
+        defer cache.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
+
+        var r0 = try client.fetch(.{
+            .url = "http://shadow.example/p",
+            .headers = &.{.{ .name = "Accept-Language", .value = "en" }},
+        });
+        defer r0.deinit();
+        var r1 = try client.fetch(.{
+            .url = "http://shadow.example/p",
+            .headers = &.{.{ .name = "Accept-Language", .value = "en" }},
+        });
+        defer r1.deinit();
+        try std.testing.expectEqualStrings("new-en", r1.body);
+
+        var r2 = try client.fetch(.{
+            .url = "http://shadow.example/p",
+            .headers = &.{.{ .name = "Accept-Language", .value = "en" }},
+        });
+        defer r2.deinit();
+        try std.testing.expectEqualStrings("new-en", r2.body);
+        try std.testing.expectEqual(@as(u64, 1), cache.stats().hits);
+    }
+
+    // 3. Per-key Vary eviction uses LRU (evicts cold variant, keeps hot variant).
+    {
+        var mock: MockTransport = .init(gpa);
+        defer mock.deinit();
+        try mock.pushResponse(.{ .status = .ok, .headers = &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Vary", .value = "Accept-Language" } }, .body = "en" });
+        try mock.pushResponse(.{ .status = .ok, .headers = &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Vary", .value = "Accept-Language" } }, .body = "fr" });
+        try mock.pushResponse(.{ .status = .ok, .headers = &.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Vary", .value = "Accept-Language" } }, .body = "de" });
+
+        var cache = CacheTransport.init(gpa, mock.transport(), .{ .max_variants_per_key = 2 });
+        defer cache.deinit();
+        var client = Client.initWithTransport(gpa, rt.io(), cache.transport(), .{});
+        defer client.deinit();
+
+        var r_en = try client.fetch(.{ .url = "http://v.example/p", .headers = &.{.{ .name = "Accept-Language", .value = "en" }} });
+        defer r_en.deinit();
+        var r_fr = try client.fetch(.{ .url = "http://v.example/p", .headers = &.{.{ .name = "Accept-Language", .value = "fr" }} });
+        defer r_fr.deinit();
+        // Touch `en` so `fr` becomes the LRU variant.
+        var r_en_hit = try client.fetch(.{ .url = "http://v.example/p", .headers = &.{.{ .name = "Accept-Language", .value = "en" }} });
+        defer r_en_hit.deinit();
+        // Insert `de` -> must evict `fr` while keeping `en`.
+        var r_de = try client.fetch(.{ .url = "http://v.example/p", .headers = &.{.{ .name = "Accept-Language", .value = "de" }} });
+        defer r_de.deinit();
+        var r_en_still = try client.fetch(.{ .url = "http://v.example/p", .headers = &.{.{ .name = "Accept-Language", .value = "en" }} });
+        defer r_en_still.deinit();
+        try std.testing.expectEqual(@as(u64, 2), cache.stats().hits);
+        try std.testing.expectEqual(@as(usize, 3), mock.requests().len);
+    }
+
+    // 4. Full 3-layer stack: Client -> CacheTransport -> RetryTransport -> CircuitBreakerTransport -> Pool.
+    {
+        const MockServer = @import("testing/MockServer.zig");
+        const CircuitBreakerTransport = @import("CircuitBreakerTransport.zig");
+        const Pool = @import("Pool.zig");
+
+        const FlakyOnce = struct {
+            calls: std.atomic.Value(u32) = .init(0),
+            fn handle(ctx: ?*anyopaque, stream: zio.net.Stream) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                var rbuf: [512]u8 = undefined;
+                var wbuf: [512]u8 = undefined;
+                var r = stream.reader(&rbuf);
+                var w = stream.writer(&wbuf);
+                while (true) {
+                    MockServer.drainHeaders(&r.interface) catch return;
+                    const n = self.calls.fetchAdd(1, .acq_rel);
+                    if (n == 0) {
+                        w.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy") catch return;
+                    } else {
+                        w.interface.writeAll("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 6\r\n\r\ncached") catch return;
+                    }
+                    w.interface.flush() catch return;
+                }
+            }
+        };
+
+        var st: FlakyOnce = .{};
+        var srv: MockServer = undefined;
+        try srv.start(&st, FlakyOnce.handle);
+        defer srv.stop();
+
+        var pool = Pool.init(gpa, rt.io(), .{});
+        defer pool.deinit();
+        var cb = CircuitBreakerTransport.init(gpa, pool.transport(), .{ .failure_threshold = 3 });
+        defer cb.deinit();
+        var retry = RetryTransport.init(cb.transport(), .{ .max_retries = 2, .initial_backoff = .fromMilliseconds(1) });
+        var cache = CacheTransport.init(gpa, retry.transport(), .{});
+        defer cache.deinit();
+
+        var client = Client.initWithTransportAndPool(gpa, rt.io(), cache.transport(), &pool, .{});
+        defer client.deinit();
+
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/item", .{srv.port()});
+
+        var first = try client.get(url);
+        defer first.deinit();
+        try std.testing.expectEqualStrings("cached", first.body);
+
+        var second = try client.get(url);
+        defer second.deinit();
+        try std.testing.expectEqualStrings("cached", second.body);
+        try std.testing.expectEqual(@as(u32, 2), st.calls.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 1), cache.stats().hits);
+    }
 }

@@ -119,21 +119,28 @@ pub fn main(init: std.process.Init) !void {
     });
 
     // 1. Compressed text message (exceeds default 64-byte compression threshold)
-    const msg_text = "Hello WebSocket from Kite v0.2.0! " ++
+    const msg_text = "Hello WebSocket from Kite! " ++
         "RFC 7692 permessage-deflate compresses repeated payloads transparently.";
     try conn.sendText(msg_text);
-    if (try conn.readMessage()) |msg| {
-        std.debug.print("Echoed [{t}] ({d} bytes): {s}\n", .{ msg.kind, msg.payload.len, msg.payload });
-    }
+    if (try conn.readMessage()) |msg| switch (msg) {
+        .text => |payload| std.debug.print("Echoed [text] ({d} bytes): {s}\n", .{ payload.len, payload }),
+        .binary => |payload| std.debug.print("Echoed [binary] ({d} bytes)\n", .{payload.len}),
+        .pong => |payload| std.debug.print("Pong ({d} bytes)\n", .{payload.len}),
+        .close => |c| std.debug.print("Unexpected close: code={?t} reason=\"{s}\"\n", .{ c.code, c.reason }),
+    };
 
     // 2. Multi-fragment outbound message
     try conn.sendFragmented(.text, &.{ "frag-1 + ", "frag-2" });
-    if (try conn.readMessage()) |msg| {
-        std.debug.print("Fragmented echo [{t}]: {s}\n", .{ msg.kind, msg.payload });
-    }
+    if (try conn.readMessage()) |msg| switch (msg) {
+        .text => |payload| std.debug.print("Fragmented echo [text]: {s}\n", .{payload}),
+        .binary => |payload| std.debug.print("Fragmented echo [binary] ({d} bytes)\n", .{payload.len}),
+        .pong => |payload| std.debug.print("Pong ({d} bytes)\n", .{payload.len}),
+        .close => |c| std.debug.print("Unexpected close: code={?t} reason=\"{s}\"\n", .{ c.code, c.reason }),
+    };
 
-    try conn.close(@backingInt(kite.ws.CloseCode.normal), "done");
-    if (try conn.readMessage()) |closed| {
-        std.debug.print("Closed cleanly: code={?d} reason=\"{s}\"\n", .{ closed.close_code, closed.payload });
-    }
+    try conn.close(.normal, "done");
+    if (try conn.readMessage()) |msg| switch (msg) {
+        .close => |c| std.debug.print("Closed cleanly: code={?t} reason=\"{s}\"\n", .{ c.code, c.reason }),
+        else => {},
+    };
 }

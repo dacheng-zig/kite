@@ -34,14 +34,22 @@ const LoggingTransport = struct {
         const ex = try self.inner.openExchange(req);
         const elapsed_ms = (zio.Timestamp.now(.awake).toNanoseconds() -| t0.toNanoseconds()) / zio.time.ns_per_ms;
 
-        std.debug.print("[transport] {s} {s}://{s}:{d}{s} (open+send {d}ms)\n", .{
-            req.method.name(),
-            @tagName(req.origin.scheme),
-            req.origin.host,
-            req.origin.port,
-            req.target,
-            elapsed_ms,
-        });
+        switch (req.origin) {
+            .net => |n| std.debug.print("[transport] {s} {s}://{s}:{d}{s} (open+send {d}ms)\n", .{
+                req.method.name(),
+                @tagName(n.scheme),
+                n.host,
+                n.port,
+                req.target,
+                elapsed_ms,
+            }),
+            .unix => |path| std.debug.print("[transport] {s} http+unix://{s}{s} (open+send {d}ms)\n", .{
+                req.method.name(),
+                path,
+                req.target,
+                elapsed_ms,
+            }),
+        }
         return ex;
     }
 };
@@ -74,7 +82,7 @@ pub fn main(init: std.process.Init) !void {
         });
         defer res.deinit();
         std.debug.print("Status: {d} {s}, Location: {s}\n\n", .{
-            res.status.code(),
+            kite.http.statusCode(res.status),
             res.reason,
             res.headers.get("Location") orelse "<none>",
         });
@@ -91,7 +99,7 @@ pub fn main(init: std.process.Init) !void {
         defer res.deinit();
         std.debug.print("Final URL: {s} -> {d} {s} ({d} bytes)\n\n", .{
             res.final_url,
-            res.status.code(),
+            kite.http.statusCode(res.status),
             res.reason,
             res.body.len,
         });
@@ -105,7 +113,7 @@ pub fn main(init: std.process.Init) !void {
     })) |res_val| {
         var res = res_val;
         defer res.deinit();
-        std.debug.print("Completed within 1ms! Status: {d}\n", .{res.status.code()});
+        std.debug.print("Completed within 1ms! Status: {d}\n", .{kite.http.statusCode(res.status)});
     } else |err| switch (err) {
         error.Timeout => std.debug.print("Caught expected error.Timeout cleanly!\n", .{}),
         else => return err,
